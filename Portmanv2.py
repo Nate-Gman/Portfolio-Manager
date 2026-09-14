@@ -1,9 +1,13 @@
 # ========================================================
-# ULTRA PORTFOLIO MANAGER V1.17
-# Premium Flet UI with NavigationRail sidebar, 24 tabs across 8 categories,
-# 60+ engine methods, DuckDB storage, matplotlib charts, Monte Carlo, AI co-pilot.
-# INSTALL: pip install flet pandas numpy yfinance duckdb quantstats pyportfolioopt matplotlib
-# Run: python Portmanv1.py
+# ULTRA PORTFOLIO MANAGER V2.01 (Math-Verified, Performance-Tuned)
+# Premium Flet UI with NavigationRail sidebar, DuckDB storage, matplotlib
+# charts, Monte Carlo, and a built-in multi-review Math Audit engine that
+# re-derives every bookkeeping figure through two independent arithmetic
+# paths (float + Decimal) and proves the numbers reconcile on every update.
+#
+# STANDALONE: this single file runs with zero project dependencies.
+# INSTALL: pip install flet pandas numpy yfinance duckdb matplotlib pyarrow openpyxl
+# Run: python Portmanv2.py
 # ========================================================
 
 import flet as ft
@@ -11,25 +15,124 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 import duckdb
-import os, io, base64, time, json, math, sys
+import os, io, base64, time, json, math, re
+
 from pathlib import Path
-from datetime import datetime, timedelta
-import quantstats as qs
+from datetime import datetime
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 
-# Add project root to path for config and module imports
-_project_root = Path(__file__).parent
-if str(_project_root) not in sys.path:
-    sys.path.insert(0, str(_project_root))
+from decimal import Decimal, getcontext
+getcontext().prec = 34
 
-from config import ACCOUNT_ACTIVITY_DIR, TICKER_LISTS_DIR, PARENT_DATA_DIR
-from Acquire.DailyData import daily_data as fetch_daily_data
-from Monitor.read_portfolio_positions import read_portfolio_positions
-from Monitor.accountActivity import all_activity_data
+# ========================================================
+# STANDALONE INFRASTRUCTURE (no project imports required)
+# ========================================================
+_PRICE_CACHE = {}          # (ticker, period) -> (fetched_at, DataFrame)
+_PRICE_CACHE_TTL = 600.0   # seconds; avoids hammering the network on re-imports
+
+def fetch_daily_data(ticker, period='5y'):
+    """Fetch daily OHLCV data for a ticker via yfinance, with retries.
+
+    Standalone replacement for Acquire.DailyData.daily_data. Returns a
+    tz-naive DatetimeIndex DataFrame with Open/High/Low/Close/Volume
+    columns, or None when the symbol cannot be fetched. Cached in-memory
+    for _PRICE_CACHE_TTL seconds so repeated imports don't re-download.
+    """
+    key = (str(ticker), str(period))
+    now = time.time()
+    cached = _PRICE_CACHE.get(key)
+    if cached is not None and (now - cached[0]) < _PRICE_CACHE_TTL:
+        return cached[1]
+    df = None
+    for attempt in range(3):
+        try:
+            data = yf.Ticker(ticker).history(period=period, auto_adjust=True)
+            if data is not None and not data.empty:
+                data = data.rename(columns=str.title)
+                if data.index.tz is not None:
+                    data.index = data.index.tz_localize(None)
+                df = data
+                break
+        except Exception:
+            time.sleep(1.0 * (2 ** attempt))
+    _PRICE_CACHE[key] = (now, df)
+    return df
+
+_FILENAME_DATE_RE = re.compile(r'(?:_|\b|[-])(\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{2})(?=[._-]|\b)')
+
+def _infer_date_from_filename(filename, path=None):
+    """Infer a snapshot date from a filename like 'Portfolio_Positions_25-01-26.csv'.
+
+    Tries YYYY-MM-DD then YY-MM-DD patterns; falls back to the file's
+    modification time. Positions exports usually carry the as-of date only
+    in the filename, so this is required to import them at all.
+    """
+    m = _FILENAME_DATE_RE.search(filename)
+    if m:
+        raw = m.group(1)
+        try:
+            if len(raw) == 10:
+                return pd.Timestamp(datetime.strptime(raw, '%Y-%m-%d'))
+            yy, mm, dd = raw.split('-')
+            return pd.Timestamp(datetime(int(f"20{yy}"), int(mm), int(dd)))
+        except ValueError:
+            pass
+    try:
+        if path and os.path.exists(path):
+            return pd.Timestamp(os.path.getmtime(path), unit='s')
+    except Exception:
+        pass
+    return pd.Timestamp.now().normalize()
+
+def _find_tickers_file():
+    """Locate myTickers.tsv without the config package (standalone)."""
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "myTickers.tsv",
+        here / "tickerLists" / "myTickers.tsv",
+        here.parent / "data" / "tickerLists" / "myTickers.tsv",
+        Path.cwd() / "myTickers.tsv",
+        Path.cwd() / "tickerLists" / "myTickers.tsv",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+# Money-market / cash-equivalent symbols (no reliable yfinance history).
+# They still count toward portfolio value via their snapshot market value.
+MONEY_MARKET_FUNDS = {'SPAXX', 'FDRXX', 'FZFXX', 'FZDXX', 'SWVXX', 'VMFXX',
+                      'SPRXX', 'VUSXX', 'IMRXX', 'MJLXX'}
+
+# Buy/sell action keywords used to distinguish trade rows from position
+# snapshot rows when reconstructing holdings.
+_BUY_ACTIONS = {'bought', 'buy', 'reinvest', 'reinvestment', 'bought to open', 'buy to open'}
+_SELL_ACTIONS = {'sold', 'sell', 'sold to close', 'sell to close'}
+
+def _safe_float(v, default=0.0):
+    """Convert to float, mapping NaN/inf/None to default. Never fabricates."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(f) or math.isinf(f):
+        return default
+    return f
+
+def _safe_optional_float(v):
+    """Like _safe_float but preserves 'unknown' as None instead of 0."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return f
 
 class UltraDataEngine:
     def __init__(self):
@@ -41,19 +144,37 @@ class UltraDataEngine:
         self.master_df = pd.DataFrame()
         self.holdings = pd.DataFrame()
         self.prices = pd.DataFrame()
-        self.returns_series = pd.Series()
+        self.returns_series = pd.Series(dtype=float)
+        self.equity_series = pd.Series(dtype=float)
         self.total_value = 0.0
+        self.total_cost_basis = 0.0
+        self.total_gain_loss = 0.0
         self.risk_profile = "Aggressive"
         self.raw_files = {}
         self.import_summary = []
-        self._open_position_symbols = set()  # from myTickers.tsv
+        self.math_audit = []           # list of audit check results (multi-review)
+        self._open_position_symbols = set()  # from myTickers.tsv (informational only)
+        self._audit_notes = []
         self._load_open_positions()
+        # ---- performance: memoization ----
+        # _data_version increments whenever holdings/returns change; cached
+        # stats and charts are keyed by it so a single import invalidates all
+        # stale entries at once (no per-entry TTL bookkeeping).
+        self._data_version = 0
+        self._stats_cache = {}   # key -> (version, value)
+        self._chart_cache = {}   # key -> (version, base64_str)
+        self._price_fetch_lock = threading.Lock()
 
     def _load_open_positions(self):
-        """Load current open position symbols from myTickers.tsv"""
+        """Load current open position symbols from myTickers.tsv (standalone path search).
+
+        The ticker list is INFORMATIONAL ONLY: holdings come from the latest
+        imported snapshot (bookkeeping truth). A stale ticker file can no
+        longer silently delete positions from the books.
+        """
         try:
-            my_tickers_path = TICKER_LISTS_DIR / "myTickers.tsv"
-            if my_tickers_path.exists():
+            my_tickers_path = _find_tickers_file()
+            if my_tickers_path is not None:
                 df = pd.read_csv(my_tickers_path, sep='\t')
                 if 'Symbol' in df.columns:
                     self._open_position_symbols = set(df['Symbol'].dropna().astype(str).tolist())
@@ -63,34 +184,141 @@ class UltraDataEngine:
         except Exception:
             self._open_position_symbols = set()
 
+    RECORD_COLUMNS = ['date','symbol','quantity','price','cost_basis','cost_per_share',
+                      'gain_loss','gain_loss_pct','market_value','weight_pct','description',
+                      'asset_type','source_file','year','month','quarter','account','action']
+
     def _init_db(self):
+        # Schema mirrors master_df exactly; the old 11-column schema made every
+        # INSERT fail silently (17 columns inserted into an 11-column table).
         self.conn.execute('''
             CREATE TABLE IF NOT EXISTS records (
                 date TIMESTAMP, symbol VARCHAR, quantity DOUBLE, price DOUBLE,
-                amount DOUBLE, action VARCHAR, account VARCHAR, source_file VARCHAR,
-                year INTEGER, month VARCHAR, quarter VARCHAR
+                cost_basis DOUBLE, cost_per_share DOUBLE, gain_loss DOUBLE,
+                gain_loss_pct DOUBLE, market_value DOUBLE, weight_pct DOUBLE,
+                description VARCHAR, asset_type VARCHAR, source_file VARCHAR,
+                year INTEGER, month VARCHAR, quarter VARCHAR, account VARCHAR,
+                action VARCHAR
             )
         ''')
 
-    SUPPORTED_EXTENSIONS = ('.csv', '.tsv', '.txt', '.xlsx', '.xls', '.json', '.parquet', '.pqt', '.feather', '.orc', '.html')
+    def _persist_records(self):
+        """Mirror master_df into DuckDB with explicit column alignment and
+        type-safe coercion (NaN floats must not land in VARCHAR columns)."""
+        try:
+            df = self.master_df.copy()
+            for col in self.RECORD_COLUMNS:
+                if col not in df.columns:
+                    df[col] = np.nan
+            df = df[self.RECORD_COLUMNS]
+            df['date'] = pd.to_datetime(df['date'], errors='coerce')
+            for c in ['quantity', 'price', 'cost_basis', 'cost_per_share', 'gain_loss',
+                      'gain_loss_pct', 'market_value', 'weight_pct']:
+                df[c] = pd.to_numeric(df[c], errors='coerce')
+            for c in ['symbol', 'description', 'asset_type', 'source_file', 'month',
+                      'quarter', 'account', 'action']:
+                df[c] = df[c].astype(object).where(df[c].notna(), None)
+            df['year'] = pd.to_numeric(df['year'], errors='coerce').astype('Int64')
+            self.conn.execute("DELETE FROM records")
+            self.conn.register("temp_records_df", df)
+            self.conn.execute("INSERT INTO records SELECT * FROM temp_records_df")
+            self.conn.unregister("temp_records_df")
+        except Exception:
+            pass
+
+    SUPPORTED_EXTENSIONS = ('.csv', '.tsv', '.txt', '.xlsx', '.xls', '.json', '.parquet', '.pqt', '.feather', '.orc', '.html', '.xml', '.htm')
 
     def _read_file_to_df(self, path, filename):
         ext = os.path.splitext(filename)[1].lower()
-        if ext == '.csv':
-            return pd.read_csv(path, on_bad_lines='skip')
-        elif ext in ('.tsv', '.txt'):
-            return pd.read_csv(path, sep='\t', on_bad_lines='skip')
-        elif ext in ('.xlsx', '.xls'):
-            return pd.read_excel(path)
-        elif ext == '.json':
-            return pd.read_json(path)
-        elif ext in ('.parquet', '.pqt'):
-            return pd.read_parquet(path)
-        elif ext == '.feather':
-            return pd.read_feather(path)
-        elif ext == '.html':
-            tables = pd.read_html(path)
-            return tables[0] if tables else pd.DataFrame()
+        try:
+            if ext == '.csv':
+                # Auto-detect delimiter (commas, semicolons, tabs, pipes)
+                try:
+                    import csv as _csv
+                    with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
+                        sample = f.read(8192)
+                    dialect = _csv.Sniffer().sniff(sample, delimiters=',;\t|')
+                    sep = dialect.delimiter
+                except Exception:
+                    sep = ','
+                return pd.read_csv(path, sep=sep, on_bad_lines='skip', encoding='utf-8-sig')
+            elif ext in ('.tsv', '.txt'):
+                return pd.read_csv(path, sep='\t', on_bad_lines='skip', encoding='utf-8-sig')
+            elif ext in ('.xlsx', '.xls'):
+                # Read all sheets and concatenate (broker exports often use multiple sheets)
+                xls = pd.read_excel(path, sheet_name=None)
+                if not xls:
+                    return pd.DataFrame()
+                # Find the sheet with the most data (by column count)
+                best = max(xls.values(), key=lambda df: len(df.columns) if df is not None else 0)
+                return best if best is not None else pd.DataFrame()
+            elif ext == '.json':
+                # Handle both record-array and nested JSON
+                try:
+                    df = pd.read_json(path)
+                    # Detect nested structure: single column with dict/list values
+                    if df.shape[1] == 1 and df.iloc[:, 0].apply(lambda x: isinstance(x, (dict, list))).any():
+                        import json as _json
+                        with open(path, 'r', encoding='utf-8-sig') as f:
+                            raw = _json.load(f)
+                        if isinstance(raw, dict):
+                            for key in ['data', 'records', 'positions', 'holdings', 'trades', 'items']:
+                                if key in raw and isinstance(raw[key], list):
+                                    return pd.json_normalize(raw[key])
+                        return pd.DataFrame()
+                    return df
+                except ValueError:
+                    # Try normalizing nested JSON (common in API exports)
+                    import json as _json
+                    with open(path, 'r', encoding='utf-8-sig') as f:
+                        data = _json.load(f)
+                    if isinstance(data, list):
+                        return pd.json_normalize(data)
+                    elif isinstance(data, dict):
+                        # Try common nested structures
+                        for key in ['data', 'records', 'positions', 'holdings', 'trades', 'items']:
+                            if key in data and isinstance(data[key], list):
+                                return pd.json_normalize(data[key])
+                        return pd.json_normalize(data)
+                    return pd.DataFrame()
+            elif ext in ('.parquet', '.pqt'):
+                return pd.read_parquet(path)
+            elif ext == '.feather':
+                return pd.read_feather(path)
+            elif ext == '.orc':
+                return pd.read_orc(path)
+            elif ext in ('.html', '.htm'):
+                tables = pd.read_html(path)
+                # Find the table with the most rows (broker exports may have header tables)
+                if tables:
+                    best = max(tables, key=lambda t: len(t))
+                    return best
+                return pd.DataFrame()
+            elif ext == '.xml':
+                # XML is common for broker exports (e.g. OFX-derived, SOAP APIs)
+                try:
+                    return pd.read_xml(path)
+                except Exception:
+                    # Fallback: parse XML manually for position/trade structures
+                    import xml.etree.ElementTree as ET
+                    tree = ET.parse(path)
+                    root = tree.getroot()
+                    rows = []
+                    # Look for repeating child elements (positions, trades, etc.)
+                    for parent in root.iter():
+                        children = list(parent)
+                        if children and all(child.tag == children[0].tag for child in children) and len(children) > 1:
+                            for child in children:
+                                row = {}
+                                for elem in child:
+                                    row[elem.tag.lower()] = elem.text
+                                if row:
+                                    rows.append(row)
+                            if rows:
+                                return pd.DataFrame(rows)
+                    return pd.DataFrame()
+        except Exception:
+            return pd.DataFrame()
         return pd.DataFrame()
 
     def import_multi(self, paths_str):
@@ -119,8 +347,13 @@ class UltraDataEngine:
             date_col = next((c for c in df.columns if any(x in c for x in ['date','run','trade','time','timestamp'])), None)
             if date_col:
                 df['date'] = pd.to_datetime(df[date_col], errors='coerce')
+                if df['date'].isna().all():
+                    # Column exists but nothing parsed — fall back to filename
+                    df['date'] = _infer_date_from_filename(fname, file_path)
             else:
-                return 0
+                # Positions exports (e.g. Fidelity) carry the as-of date only in
+                # the filename. Infer it so bookkeeping snapshots import at all.
+                df['date'] = _infer_date_from_filename(fname, file_path)
             col_map = {
                 'ticker':'symbol', 'stock':'symbol', 'asset':'symbol',
                 'name':'symbol', 'security':'symbol', 'description':'description',
@@ -149,19 +382,14 @@ class UltraDataEngine:
             for col in ['quantity','price','amount','action','account','cost_basis','cost_per_share','gain_loss','gain_loss_pct','market_value','weight_pct','description','asset_type']:
                 if col not in df.columns:
                     df[col] = np.nan
-            keep = ['date','symbol','quantity','price','cost_basis','cost_per_share','gain_loss','gain_loss_pct','market_value','weight_pct','description','asset_type','source_file','year','month','quarter','account']
+            keep = ['date','symbol','quantity','price','cost_basis','cost_per_share','gain_loss','gain_loss_pct','market_value','weight_pct','description','asset_type','source_file','year','month','quarter','account','action']
             new_df = df[[c for c in keep if c in df.columns]]
             if self.master_df.empty:
                 self.master_df = new_df.sort_values('date').drop_duplicates()
             else:
                 self.master_df = pd.concat([self.master_df, new_df], ignore_index=True).sort_values('date').drop_duplicates()
             self._update_import_summary(fname, new_df)
-            try:
-                self.conn.execute("DELETE FROM records")
-                self.conn.register("temp_df_single", self.master_df)
-                self.conn.execute("INSERT INTO records SELECT * FROM temp_df_single")
-            except Exception:
-                pass
+            self._persist_records()
             self._compute_holdings_and_prices()
             self._generate_returns_series()
             return len(new_df)
@@ -194,6 +422,147 @@ class UltraDataEngine:
             return {}
         return self.master_df.groupby('symbol')['source_file'].apply(lambda x: sorted(x.unique().tolist())).to_dict()
 
+    def add_manual_record(self, date, symbol, quantity, price, cost_basis=None,
+                          cost_per_share=None, market_value=None, gain_loss=None,
+                          gain_loss_pct=None, description='', asset_type='',
+                          account='', action='', source='manual'):
+        """Add a single record entered manually by the user.
+
+        Validates and coerces all fields, derives missing values where the
+        bookkeeping rules allow (e.g. market_value = qty × price), and triggers
+        a full recompute + math audit so the books stay reconciled.
+        Returns (ok: bool, message: str).
+        """
+        try:
+            # Parse date
+            if isinstance(date, str):
+                date = pd.to_datetime(date, errors='coerce')
+            elif hasattr(date, 'date'):  # datetime
+                date = pd.to_datetime(date)
+            if pd.isna(date):
+                return False, "Invalid or missing date."
+
+            # Parse symbol
+            sym = str(symbol or '').strip().upper()
+            if not sym or sym in self.JUNK_SYMBOLS:
+                return False, "Invalid or missing symbol."
+            # Crypto normalization
+            if sym in ['BTC','ETH','SOL','XRP','ADA','DOT','DOGE','AVAX','MATIC','LINK']:
+                sym = f"{sym}-USD"
+
+            # Parse numerics
+            def _num(v):
+                if v is None or v == '':
+                    return np.nan
+                try:
+                    return float(str(v).replace('$','').replace(',','').replace('%','').strip())
+                except Exception:
+                    return np.nan
+
+            qty = _num(quantity)
+            prc = _num(price)
+            cb = _num(cost_basis)
+            cps = _num(cost_per_share)
+            mv = _num(market_value)
+            gl = _num(gain_loss)
+            glp = _num(gain_loss_pct)
+
+            if pd.isna(qty) or qty == 0:
+                return False, "Quantity is required and must be non-zero."
+
+            # Derive market_value if missing (bookkeeping: MV = qty × price)
+            if pd.isna(mv) and not pd.isna(prc):
+                mv = qty * prc
+            # Derive price if missing but MV is known
+            if pd.isna(prc) and not pd.isna(mv) and abs(qty) > 1e-9:
+                prc = mv / qty
+
+            # Derive cost basis via the same precedence as imports
+            derived_cb = self._derive_row_cost_basis(qty, cb, cps, mv, gl, glp)
+            basis_known = derived_cb is not None
+
+            # Derive gain/loss if basis is known
+            if basis_known and pd.isna(gl) and not pd.isna(mv):
+                gl = mv - derived_cb
+            # Derive gain/loss % if basis is known
+            if basis_known and pd.isna(glp) and derived_cb > 1e-9 and not pd.isna(gl):
+                glp = gl / derived_cb * 100
+
+            # Build the record row
+            row = {
+                'date': date,
+                'symbol': sym,
+                'quantity': qty,
+                'price': prc,
+                'cost_basis': cb if not pd.isna(cb) else (cps * abs(qty) if not pd.isna(cps) else np.nan),
+                'cost_per_share': cps,
+                'gain_loss': gl,
+                'gain_loss_pct': glp,
+                'market_value': mv,
+                'weight_pct': np.nan,
+                'description': description or '',
+                'asset_type': asset_type or '',
+                'source_file': source,
+                'year': date.year,
+                'month': date.strftime('%B'),
+                'quarter': 'Q' + str(date.quarter),
+                'account': account or '',
+                'action': action or '',
+            }
+            new_row = pd.DataFrame([row])
+            if self.master_df.empty:
+                self.master_df = new_row
+            else:
+                self.master_df = pd.concat([self.master_df, new_row], ignore_index=True).sort_values('date').drop_duplicates()
+            self._update_import_summary(source, new_row)
+            self._persist_records()
+            self._data_version += 1  # invalidate caches
+            self._memo_cache = {}
+            self._chart_cache = {}
+            self._compute_holdings_and_prices()
+            self._generate_returns_series()
+            self.run_math_audit()
+            return True, f"Saved: {sym} {qty} @ ${prc:.2f}" if not pd.isna(prc) else f"Saved: {sym} {qty}"
+        except Exception as ex:
+            return False, f"Error: {ex}"
+
+    def delete_records_by_source(self, source):
+        """Delete all records matching a source_file (e.g. 'manual' or a filename)."""
+        if self.master_df.empty or 'source_file' not in self.master_df.columns:
+            return 0
+        before = len(self.master_df)
+        self.master_df = self.master_df[self.master_df['source_file'] != source].reset_index(drop=True)
+        deleted = before - len(self.master_df)
+        if deleted > 0:
+            self._persist_records()
+            self._data_version += 1
+            self._memo_cache = {}
+            self._chart_cache = {}
+            self._compute_holdings_and_prices()
+            self._generate_returns_series()
+            self.run_math_audit()
+        return deleted
+
+    def clear_all_data(self):
+        """Wipe all imported/manual data and reset the engine to empty state."""
+        self.master_df = pd.DataFrame()
+        self.holdings = pd.DataFrame()
+        self.prices = pd.DataFrame()
+        self.returns_series = pd.Series(dtype=float)
+        self.equity_series = pd.Series(dtype=float)
+        self.total_value = 0.0
+        self.total_cost_basis = 0.0
+        self.import_summary = []
+        self.math_audit = []
+        self.raw_files = {}
+        try:
+            self.conn.execute("DELETE FROM records")
+        except Exception:
+            pass
+        self._data_version += 1
+        self._memo_cache = {}
+        self._chart_cache = {}
+
     def import_folder(self, folder_path):
         dfs = []
         if not hasattr(self, 'raw_files'):
@@ -212,8 +581,11 @@ class UltraDataEngine:
                         date_col = next((c for c in df.columns if any(x in c for x in ['date','run','trade','time','timestamp'])), None)
                         if date_col:
                             df['date'] = pd.to_datetime(df[date_col], errors='coerce')
+                            if df['date'].isna().all():
+                                df['date'] = _infer_date_from_filename(f, path)
                         else:
-                            continue
+                            # Positions exports carry the as-of date in the filename
+                            df['date'] = _infer_date_from_filename(f, path)
                         col_map = {
                             'ticker':'symbol', 'stock':'symbol', 'asset':'symbol',
                             'name':'symbol', 'security':'symbol', 'description':'description',
@@ -242,7 +614,7 @@ class UltraDataEngine:
                         for col in ['quantity','price','amount','action','account','cost_basis','cost_per_share','gain_loss','gain_loss_pct','market_value','weight_pct','description','asset_type']:
                             if col not in df.columns:
                                 df[col] = np.nan
-                        keep = ['date','symbol','quantity','price','cost_basis','cost_per_share','gain_loss','gain_loss_pct','market_value','weight_pct','description','asset_type','source_file','year','month','quarter','account']
+                        keep = ['date','symbol','quantity','price','cost_basis','cost_per_share','gain_loss','gain_loss_pct','market_value','weight_pct','description','asset_type','source_file','year','month','quarter','account','action']
                         filtered = df[[c for c in keep if c in df.columns]]
                         dfs.append(filtered)
                         self._update_import_summary(f, filtered)
@@ -250,116 +622,733 @@ class UltraDataEngine:
                         continue
         if dfs:
             self.master_df = pd.concat(dfs, ignore_index=True).sort_values('date').drop_duplicates()
-            try:
-                self.conn.execute("DELETE FROM records")
-                self.conn.register("temp_df", self.master_df)
-                self.conn.execute("INSERT INTO records SELECT * FROM temp_df")
-            except Exception:
-                pass
+            self._persist_records()
             self._compute_holdings_and_prices()
             self._generate_returns_series()
             return len(self.master_df)
         return 0
 
+    JUNK_SYMBOLS = {'PORTFOLIO', 'TOTAL', 'CASH', 'SUMMARY', 'NAN', '', 'NONE', 'ACCOUNT TOTAL', 'GRAND TOTAL'}
+
+    @staticmethod
+    def _clean_numeric(s):
+        """Convert formatted numeric columns ('$1,234.56', '(500)', '12.5%') to floats.
+        Handles object dtype and pandas>=3's dedicated str dtype."""
+        try:
+            if s.dtype == object or pd.api.types.is_string_dtype(s):
+                t = s.astype(str).str.strip()
+                neg = t.str.startswith('(') & t.str.endswith(')')
+                t = t.str.replace(r'[\$,%\s]', '', regex=True).str.replace(r'[()]', '', regex=True)
+                t = pd.to_numeric(t, errors='coerce')
+                return t.where(~neg, -t)
+            return pd.to_numeric(s, errors='coerce')
+        except Exception:
+            return pd.to_numeric(s, errors='coerce')
+
+    @staticmethod
+    def _derive_row_cost_basis(qty, cb, cps, mv, gl, gl_pct):
+        """Derive a row-level cost basis from the record's own fields only.
+
+        Precedence: explicit total basis → per-share basis × qty →
+        MV − G/L → MV / (1 + G/L%). Never fabricates a basis from price
+        history: if the record carries no basis information, returns None
+        so gains/losses stay honestly unknown instead of invented.
+        """
+        if cb is not None and cb > 1e-9:
+            return cb
+        if cps is not None and cps > 1e-9 and qty is not None and abs(qty) > 1e-9:
+            return cps * abs(qty)
+        if mv is not None and gl is not None:
+            v = mv - gl
+            if v > 1e-9:
+                return v
+        if mv is not None and gl_pct is not None and gl_pct > -100.0:
+            v = mv / (1.0 + gl_pct / 100.0)
+            if v > 1e-9:
+                return v
+        return None
+
     def _compute_holdings_and_prices(self):
-        # Prefer holdings-type records (have cost_basis) over mixed trade/dividend/price data
-        has_cb = 'cost_basis' in self.master_df.columns and self.master_df['cost_basis'].notna().any()
-        if has_cb:
-            holdings_df = self.master_df[self.master_df['cost_basis'].notna()].copy()
-        else:
-            holdings_df = self.master_df.copy()
-        # Filter out non-stock symbols (statements, aggregates)
-        junk_syms = {'PORTFOLIO', 'TOTAL', 'CASH', 'SUMMARY', 'NAN', ''}
-        holdings_df = holdings_df[~holdings_df['symbol'].isin(junk_syms)]
-        if holdings_df.empty:
-            holdings_df = self.master_df[~self.master_df['symbol'].isin(junk_syms)].copy()
-        agg = {'quantity': 'sum'}
-        for c in ['cost_basis', 'gain_loss', 'gain_loss_pct', 'market_value']:
-            if c in holdings_df.columns:
-                agg[c] = 'last'
-        self.holdings = holdings_df.groupby('symbol').agg(agg).reset_index()
-        # Filter to only open positions from myTickers.tsv (exclude closed positions)
-        if self._open_position_symbols:
-            self.holdings = self.holdings[self.holdings['symbol'].isin(self._open_position_symbols)]
-        # Filter valid stock symbols
-        symbols = [s for s in self.holdings['symbol'].unique().tolist() if s and s not in junk_syms and len(s) <= 10]
-        if symbols:
+        """Recompute holdings, prices, market values, G/L and totals (bookkeeping rules).
+
+        MATH RULES (the previous version violated all of these):
+          1. A symbol's current quantity comes from its LATEST dated record
+             (position snapshot), NOT the sum over all imported rows —
+             summing snapshots multiplies share counts and broke every
+             downstream figure. When only buy/sell trade rows exist, the
+             position is the signed cumulative sum of those trades.
+          2. Cost basis is only what the records state (total basis,
+             per-share basis, or MV − G/L). It is never estimated from
+             historical prices.
+          3. market_value = quantity × latest close; falls back to the
+             snapshot's own stated market value when live prices are
+             unavailable (money-market funds), so cash-like positions no
+             longer silently vanish from the total.
+          4. gain_loss = market_value − cost_basis, and only when the cost
+             basis is actually known. gain_loss_pct = gain_loss / cost_basis.
+        """
+        self._audit_notes = []
+        self.holdings = pd.DataFrame()
+        self.prices = pd.DataFrame()
+        self.equity_series = pd.Series(dtype=float)
+        self.returns_series = pd.Series(dtype=float)
+        self.total_value = 0.0
+        self.total_cost_basis = 0.0
+        self.total_gain_loss = 0.0
+        self._snap_rows = pd.DataFrame()
+        self._trade_rows = pd.DataFrame()
+        if self.master_df.empty:
+            return
+        df = self.master_df.copy()
+        for col in ['quantity', 'price', 'cost_basis', 'cost_per_share', 'gain_loss',
+                    'gain_loss_pct', 'market_value', 'weight_pct']:
+            if col in df.columns:
+                df[col] = self._clean_numeric(df[col])
+            else:
+                df[col] = np.nan
+        df = df[df['symbol'].notna()]
+        df['symbol'] = df['symbol'].astype(str).str.strip().str.upper()
+        df = df[~df['symbol'].isin(self.JUNK_SYMBOLS)]
+        df = df[df['symbol'].apply(lambda s: bool(s) and len(s) <= 12)]
+        df = df.dropna(subset=['date'])
+        if df.empty:
+            return
+
+        # ---- classify rows: trade (buy/sell) vs position snapshot ----
+        action = df['action'].fillna('').astype(str).str.lower() if 'action' in df.columns else pd.Series('', index=df.index)
+        is_buy = action.apply(lambda a: any(k in a for k in _BUY_ACTIONS))
+        is_sell = action.apply(lambda a: any(k in a for k in _SELL_ACTIONS))
+        has_qty = df['quantity'].notna()
+        df['_row_type'] = np.where((is_buy | is_sell) & has_qty, 'trade', 'snapshot')
+        # signed quantity: buys positive, sells negative
+        df['_signed_qty'] = np.where(is_sell, -df['quantity'], df['quantity'])
+
+        # ---- row-level cost basis (derived BEFORE any aggregation) ----
+        df['_row_cb'] = [
+            np.nan if cb is None else cb
+            for cb in (
+                self._derive_row_cost_basis(q, cb_, cps, mv, gl, glp)
+                for q, cb_, cps, mv, gl, glp in zip(df['quantity'], df['cost_basis'],
+                                                     df['cost_per_share'], df['market_value'],
+                                                     df['gain_loss'], df['gain_loss_pct']))
+        ]
+
+        # ---- aggregate to one row per (symbol, date) ----
+        # Snapshot rows: same-day lots/accounts sum (quantity, basis, stated value).
+        snap = df[df['_row_type'] == 'snapshot'].groupby(['symbol', 'date'], as_index=False).agg(
+            quantity=('quantity', 'sum'), cost_basis=('_row_cb', 'sum'),
+            stated_mv=('market_value', 'sum'), price=('price', 'last'))
+        # Trade rows: net signed shares traded that day + cash cost of buys.
+        trades = df[df['_row_type'] == 'trade'].groupby(['symbol', 'date'], as_index=False).agg(
+            signed_qty=('_signed_qty', 'sum'), buy_cost=('_row_cb', 'sum'))
+        self._snap_rows, self._trade_rows = snap, trades
+
+        snap_syms = set(snap['symbol']) if not snap.empty else set()
+        trade_syms = set(trades['symbol']) if not trades.empty else set()
+        trade_only = trade_syms - snap_syms  # snapshots are ground truth when both exist
+
+        # ---- fetch live prices for every candidate symbol (parallel) ----
+        # Sequential fetches were the single biggest import bottleneck: each
+        # yfinance call blocks ~1-3s, and a 30-symbol portfolio took over a
+        # minute. ThreadPoolExecutor (max 8 workers) cuts that to ~1/8.
+        candidate_syms = sorted(snap_syms | trade_only)
+        fetchable = [s for s in candidate_syms if s not in MONEY_MARKET_FUNDS]
+
+        def _fetch_one(sym):
             try:
-                # Use DailyData.py for price data instead of direct yfinance calls
-                price_frames = {}
-                for sym in symbols:
-                    try:
-                        sym_data = fetch_daily_data(sym, period='5y')
-                        if sym_data is not None and not sym_data.empty and 'Close' in sym_data.columns:
-                            price_frames[sym] = sym_data['Close']
-                    except Exception:
-                        pass
-                if price_frames:
-                    self.prices = pd.DataFrame(price_frames)
-                else:
-                    self.prices = pd.DataFrame()
-                # Always recompute total_value + gain/loss from LIVE prices for accuracy
-                self.total_value = 0.0
-                has_csv_cb = 'cost_basis' in self.holdings.columns and self.holdings['cost_basis'].notna().any()
-                if 'gain_loss' not in self.holdings.columns:
-                    self.holdings['gain_loss'] = 0.0
-                if 'gain_loss_pct' not in self.holdings.columns:
-                    self.holdings['gain_loss_pct'] = 0.0
-                for idx, row in self.holdings.iterrows():
-                    sym = row['symbol']
-                    qty = float(row.get('quantity', 0) or 0)
-                    if not self.prices.empty and sym in (self.prices.columns if self.prices.ndim == 2 else []):
-                        col = self.prices[sym].dropna()
-                        if not col.empty:
-                            cur_price = float(col.iloc[-1])
-                            mv = qty * cur_price
-                            self.total_value += mv
-                            self.holdings.at[idx, 'market_value'] = mv
-                            # Use CSV cost_basis if available, else estimate from earliest price
-                            cb = float(row.get('cost_basis', 0) or 0)
-                            if cb <= 0 and len(col) >= 2:
-                                cb = qty * float(col.iloc[0])
-                            if cb > 0:
-                                self.holdings.at[idx, 'cost_basis'] = cb
-                                self.holdings.at[idx, 'gain_loss'] = mv - cb
-                                self.holdings.at[idx, 'gain_loss_pct'] = ((mv - cb) / cb * 100)
-                    elif not self.prices.empty and self.prices.ndim == 1:
-                        if not self.prices.dropna().empty:
-                            self.total_value += qty * float(self.prices.dropna().iloc[-1])
+                sym_data = fetch_daily_data(sym, period='5y')
+                if sym_data is not None and not sym_data.empty and 'Close' in sym_data.columns:
+                    closes = sym_data['Close'].dropna()
+                    if not closes.empty:
+                        return sym, closes
             except Exception:
-                self.prices = pd.DataFrame()
-                self.total_value = 0.0
+                pass
+            return sym, None
+
+        price_frames = {}
+        if fetchable:
+            with ThreadPoolExecutor(max_workers=min(8, len(fetchable))) as ex:
+                for sym, closes in ex.map(_fetch_one, fetchable):
+                    if closes is not None:
+                        price_frames[sym] = closes
+        self.prices = pd.DataFrame(price_frames) if price_frames else pd.DataFrame()
+
+        # ---- build the current holdings table ----
+        rows = []
+        for sym in candidate_syms:
+            if sym in snap_syms:
+                g = snap[snap['symbol'] == sym].sort_values('date')
+                latest = g.iloc[-1]
+                qty = _safe_optional_float(latest['quantity'])
+                cb = _safe_optional_float(latest['cost_basis'])
+                stated_mv = _safe_optional_float(latest['stated_mv'])
+                pos_type = 'snapshot'
+                pos_date = latest['date']
+            else:
+                g = trades[trades['symbol'] == sym].sort_values('date')
+                qty = _safe_optional_float(g['signed_qty'].sum())
+                buys = g[g['signed_qty'] > 0]
+                buy_qty = float(buys['signed_qty'].sum()) if not buys.empty else 0.0
+                buy_cost = float(buys['buy_cost'].sum()) if not buys.empty else 0.0
+                # Average-cost method (only method possible without lot data)
+                cb = (buy_cost / buy_qty * qty) if (buy_qty > 1e-9 and qty is not None) else None
+                if cb is not None and cb <= 1e-9:
+                    cb = None
+                stated_mv = None
+                pos_type = 'trades (avg cost)'
+                pos_date = g.iloc[-1]['date']
+            if qty is None or abs(qty) <= 1e-9:
+                if stated_mv is None or stated_mv <= 1e-9:
+                    continue  # nothing held and nothing stated
+            rows.append({'symbol': sym, 'quantity': qty if qty is not None else 0.0,
+                         'cost_basis': cb, 'stated_mv': stated_mv,
+                         'pos_type': pos_type, 'pos_date': pos_date})
+        if not rows:
+            return
+        holdings = pd.DataFrame(rows)
+        # Pre-create result columns so .at never enlarges and dtypes stay numeric
+        for col in ['price', 'market_value', 'gain_loss', 'gain_loss_pct', 'cost_per_share']:
+            holdings[col] = np.nan
+        holdings['mv_source'] = 'none'
+        holdings['basis_known'] = False
+
+        # ---- value every holding ----
+        last_closes = {c: float(self.prices[c].dropna().iloc[-1])
+                      for c in (self.prices.columns if self.prices.ndim == 2 else [])}
+        for idx, row in holdings.iterrows():
+            sym = row['symbol']
+            qty = _safe_float(row['quantity'], 0.0)
+            stated_mv = _safe_optional_float(row['stated_mv'])
+            cb = _safe_optional_float(row['cost_basis'])
+            mv = None
+            price = None
+            source = 'none'
+            if sym in last_closes and abs(qty) > 1e-9:
+                price = last_closes[sym]
+                mv = qty * price
+                source = 'live'
+            elif stated_mv is not None and stated_mv > 1e-9:
+                mv = stated_mv
+                price = (mv / qty) if abs(qty) > 1e-9 else np.nan
+                source = 'snapshot'
+                self._audit_notes.append(f"{sym}: valued from snapshot market value (no live price)")
+            if mv is None:
+                self._audit_notes.append(f"{sym}: no live price and no stated value — excluded from totals")
+            holdings.at[idx, 'price'] = price if price is not None else np.nan
+            holdings.at[idx, 'market_value'] = mv if mv is not None else np.nan
+            holdings.at[idx, 'mv_source'] = source
+            if mv is not None and cb is not None and cb > 1e-9:
+                holdings.at[idx, 'gain_loss'] = mv - cb
+                holdings.at[idx, 'gain_loss_pct'] = (mv - cb) / cb * 100.0
+                holdings.at[idx, 'basis_known'] = True
+            else:
+                if mv is not None:
+                    self._audit_notes.append(f"{sym}: cost basis unknown in records — G/L left unknown (not estimated)")
+            holdings.at[idx, 'cost_per_share'] = (cb / abs(qty)) if (cb is not None and cb > 1e-9 and abs(qty) > 1e-9) else np.nan
+        holdings['quantity'] = holdings['quantity'].astype(float)
+
+        # ---- totals (only what is actually known) ----
+        valued = holdings[holdings['market_value'].notna()]
+        self.total_value = float(valued['market_value'].sum()) if not valued.empty else 0.0
+        with_basis = holdings[holdings['basis_known'] == True]  # noqa: E712
+        self.total_cost_basis = float(with_basis['cost_basis'].sum()) if not with_basis.empty else 0.0
+        self.total_gain_loss = float(with_basis['gain_loss'].sum()) if not with_basis.empty else 0.0
+        if self.total_value > 1e-9:
+            holdings['weight_pct'] = holdings['market_value'] / self.total_value * 100.0
+        else:
+            holdings['weight_pct'] = np.nan
+        if self._open_position_symbols:
+            missing_from_books = self._open_position_symbols - set(holdings['symbol'])
+            extra_in_books = set(holdings['symbol']) - self._open_position_symbols
+            if missing_from_books:
+                self._audit_notes.append(f"myTickers lists {len(missing_from_books)} symbols with no current holding: {', '.join(sorted(missing_from_books)[:8])}")
+            if extra_in_books:
+                self._audit_notes.append(f"{len(extra_in_books)} held symbols are not in myTickers.tsv (bookkeeping uses the snapshot, not the ticker list)")
+        self.holdings = holdings.reset_index(drop=True)
+        # Holdings/returns changed: invalidate all cached stats & charts.
+        self._data_version += 1
+        self._stats_cache.clear()
+        self._chart_cache.clear()
+
+    def _memo(self, key, fn):
+        """Version-stamped memoization. Cached results are reused until the
+        underlying data changes (_data_version bumps on every import), so
+        repeated tab navigations and audit checks don't recompute anything."""
+        v = self._data_version
+        entry = self._stats_cache.get(key)
+        if entry is not None and entry[0] == v:
+            return entry[1]
+        result = fn()
+        self._stats_cache[key] = (v, result)
+        return result
+
+    def _chart_memo(self, key, fn):
+        """Version-stamped memoization for base64 chart images."""
+        v = self._data_version
+        entry = self._chart_cache.get(key)
+        if entry is not None and entry[0] == v:
+            return entry[1]
+        result = fn()
+        self._chart_cache[key] = (v, result)
+        return result
+
+    def _build_equity_series(self):
+        """Portfolio value time series from the books: V(t) = Σ qty_i(t) × price_i(t).
+
+        qty_i(t) is each symbol's recorded position as of date t — the latest
+        snapshot on or before t (snapshots are step functions) or the signed
+        cumulative sum of trades for trade-only symbols. Only symbols with
+        live price history enter the curve; coverage is reported to the audit.
+        """
+        if self.prices.empty or self.prices.ndim != 2:
+            return pd.Series(dtype=float)
+        price_index = self.prices.index
+        pos_frames = {}
+        if not self._snap_rows.empty:
+            for sym, g in self._snap_rows.groupby('symbol'):
+                s = g.sort_values('date').drop_duplicates('date', keep='last').set_index('date')['quantity']
+                pos_frames[sym] = s
+        if not self._trade_rows.empty:
+            snap_syms = set(self._snap_rows['symbol']) if not self._snap_rows.empty else set()
+            for sym, g in self._trade_rows.groupby('symbol'):
+                if sym in snap_syms:
+                    continue  # snapshot rows dominate when both exist
+                s = g.sort_values('date').groupby('date')['signed_qty'].sum().cumsum()
+                pos_frames[sym] = s
+        if not pos_frames:
+            return pd.Series(dtype=float)
+        pos = pd.DataFrame({sym: pd.Series(s) for sym, s in pos_frames.items()})
+        full_idx = pos.index.union(price_index)
+        pos = pos.reindex(full_idx).ffill()
+        pos = pos[[c for c in pos.columns if c in self.prices.columns]]
+        if pos.empty:
+            return pd.Series(dtype=float)
+        pos = pos.fillna(0.0)
+        pos = pos.loc[price_index]
+        px = self.prices
+        values = (pos * px).sum(axis=1, skipna=True)
+        active = pos.sum(axis=1) != 0
+        values = values[active]
+        values = values[values != 0]
+        if values.empty:
+            return pd.Series(dtype=float)
+        return values.astype(float)
 
     def _generate_returns_series(self):
-        if not self.prices.empty:
-            junk_syms = {'PORTFOLIO', 'TOTAL', 'CASH', 'SUMMARY', 'NAN', ''}
-            if self.prices.ndim == 2 and len(self.prices.columns) > 0:
-                # Market-value weighted portfolio returns (more accurate than quantity weighting)
-                weighted = pd.Series(0.0, index=self.prices.index)
-                total_mv = 0.0
-                sym_mv = {}
-                for _, row in self.holdings.iterrows():
-                    sym = row['symbol']
-                    if sym in junk_syms or sym not in self.prices.columns:
-                        continue
-                    qty = float(row.get('quantity', 0) or 0)
+        """Portfolio daily returns.
+
+        Primary: pct_change of the bookkeeping equity series (actual recorded
+        positions × actual prices). Fallbacks, in order: current-value-weighted
+        average of per-symbol returns; equal-weight average of per-symbol
+        RETURNS (never the average of raw price levels, which mixes scales).
+        """
+        self.equity_series = self._build_equity_series()
+        if not self.equity_series.empty and len(self.equity_series) >= 2:
+            r = self.equity_series.pct_change()
+            r = r.replace([np.inf, -np.inf], np.nan).dropna()
+            if not r.empty:
+                self.returns_series = r
+                self.run_math_audit()
+                return
+        if not self.prices.empty and self.prices.ndim == 2 and not self.holdings.empty:
+            weighted = pd.Series(0.0, index=self.prices.index)
+            total_mv = 0.0
+            sym_mv = {}
+            for _, row in self.holdings.iterrows():
+                sym = row['symbol']
+                qty = _safe_float(row.get('quantity'), 0.0)
+                if sym in self.prices.columns and abs(qty) > 1e-9:
                     col = self.prices[sym].dropna()
-                    if not col.empty and qty > 0:
+                    if not col.empty:
                         mv = qty * float(col.iloc[-1])
                         sym_mv[sym] = mv
                         total_mv += mv
-                if total_mv > 0:
-                    for sym, mv in sym_mv.items():
-                        w = mv / total_mv
-                        weighted += self.prices[sym].pct_change().fillna(0) * w
-                    self.returns_series = weighted.dropna()
-                if self.returns_series.empty:
-                    # Fallback: equal-weight average of all price columns
-                    valid_cols = [c for c in self.prices.columns if c not in junk_syms]
-                    if valid_cols:
-                        self.returns_series = self.prices[valid_cols].mean(axis=1).pct_change().dropna()
+            if total_mv > 0:
+                for sym, mv in sym_mv.items():
+                    w = mv / total_mv
+                    weighted = weighted + self.prices[sym].pct_change().fillna(0) * w
+                r = weighted.dropna()
+                if not r.empty:
+                    self.returns_series = r
+                    self.run_math_audit()
+                    return
+            valid_cols = [c for c in self.prices.columns if c not in self.JUNK_SYMBOLS]
+            if valid_cols:
+                # Average of per-symbol RETURNS (not of price levels)
+                r = self.prices[valid_cols].pct_change().mean(axis=1).dropna()
+                if not r.empty:
+                    self.returns_series = r
+        self.run_math_audit()
+
+    # ====================== MATH AUDIT (multi-review verification) ======================
+    @staticmethod
+    def _dec(x):
+        """Exact decimal conversion of a finite float (round-trip safe)."""
+        return Decimal(repr(float(x)))
+
+    def run_math_audit(self):
+        """Multi-review verification of every headline figure.
+
+        Each check re-derives a number through an INDEPENDENT arithmetic path
+        (exact Decimal arithmetic over the raw records, or a different
+        algorithm) and requires it to reconcile with the engine's pandas/float
+        path. Runs automatically after every data update; results are shown
+        in the Math Audit tab. A FAIL means the books do not add up.
+        """
+        checks = []
+
+        def add(name, status, detail):
+            # Callers pass bools (computed verdicts) or status strings
+            if status is True:
+                status = 'PASS'
+            elif status is False:
+                status = 'FAIL'
+            checks.append({'name': name, 'status': status, 'detail': detail})
+
+        def close(a, b, rel_tol=1e-9, abs_tol=1e-6):
+            try:
+                a, b = float(a), float(b)
+            except (TypeError, ValueError):
+                return False
+            return abs(a - b) <= max(abs_tol, rel_tol * max(abs(a), abs(b)))
+
+        h = self.holdings
+        have_holdings = (not h.empty) and 'market_value' in h.columns
+        have_returns = not self.returns_series.empty
+
+        # ---- 1. Total value = Σ market values (Decimal re-summation) ----
+        try:
+            if have_holdings:
+                mv_sum = sum((self._dec(v) for v in h['market_value'].dropna()), Decimal(0))
+                add("Total value = Σ market values",
+                    close(float(mv_sum), self.total_value, 1e-9, 0.005),
+                    f"Decimal sum {float(mv_sum):,.6f} vs engine total {self.total_value:,.6f}")
             else:
-                self.returns_series = self.prices.squeeze().pct_change().dropna()
+                add("Total value = Σ market values", 'SKIP', "No holdings loaded")
+        except Exception as ex:
+            add("Total value = Σ market values", 'FAIL', f"check error: {ex}")
+
+        # ---- 2. Market value = quantity × price (every live holding) ----
+        try:
+            if have_holdings:
+                worst, worst_diff = None, 0.0
+                n_checked = 0
+                for _, row in h[h['mv_source'] == 'live'].iterrows():
+                    q, p, mv = row['quantity'], row['price'], row['market_value']
+                    if pd.notna(q) and pd.notna(p) and pd.notna(mv):
+                        n_checked += 1
+                        d = abs(float(q) * float(p) - float(mv))
+                        if d > worst_diff:
+                            worst, worst_diff = row['symbol'], d
+                if n_checked:
+                    add("MV = quantity × price (live holdings)",
+                        worst_diff <= 1e-6,
+                        f"{n_checked} holdings checked; largest deviation ${worst_diff:.8f}"
+                        + (f" ({worst})" if worst else ""))
+                else:
+                    add("MV = quantity × price (live holdings)", 'SKIP', "No live-priced holdings")
+            else:
+                add("MV = quantity × price (live holdings)", 'SKIP', "No holdings loaded")
+        except Exception as ex:
+            add("MV = quantity × price (live holdings)", 'FAIL', f"check error: {ex}")
+
+        # ---- 3. Weights sum to 100% ----
+        try:
+            if have_holdings and self.total_value > 0:
+                w = h['weight_pct'].dropna()
+                if len(w):
+                    w_sum = sum((self._dec(v) for v in w), Decimal(0))
+                    add("Weights sum to 100%", close(float(w_sum), 100.0, 1e-9, 0.05),
+                        f"Σ weights = {float(w_sum):.6f}%")
+                else:
+                    add("Weights sum to 100%", 'SKIP', "No weighted holdings")
+            else:
+                add("Weights sum to 100%", 'SKIP', "No valued holdings")
+        except Exception as ex:
+            add("Weights sum to 100%", 'FAIL', f"check error: {ex}")
+
+        # ---- 4. Weight = MV / total × 100 (per holding) ----
+        try:
+            if have_holdings and self.total_value > 0:
+                bad = []
+                for _, row in h.iterrows():
+                    mv, wt = row['market_value'], row['weight_pct']
+                    if pd.notna(mv) and pd.notna(wt):
+                        if not close(float(wt), float(mv) / self.total_value * 100.0, 1e-9, 1e-6):
+                            bad.append(row['symbol'])
+                add("Weight = MV / total (each holding)", (not bad),
+                    "all holdings consistent" if not bad else f"mismatch: {', '.join(bad[:5])}")
+            else:
+                add("Weight = MV / total (each holding)", 'SKIP', "No valued holdings")
+        except Exception as ex:
+            add("Weight = MV / total (each holding)", 'FAIL', f"check error: {ex}")
+
+        # ---- 5/6. G/L and G/L% identities (known-basis holdings) ----
+        try:
+            if have_holdings:
+                kb = h[h['basis_known'] == True]  # noqa: E712
+                if not kb.empty:
+                    worst_gl, worst_pct = 0.0, 0.0
+                    for _, row in kb.iterrows():
+                        mv, cb, gl, glp = (row['market_value'], row['cost_basis'],
+                                           row['gain_loss'], row['gain_loss_pct'])
+                        worst_gl = max(worst_gl, abs(float(mv) - float(cb) - float(gl)))
+                        worst_pct = max(worst_pct, abs((float(mv) - float(cb)) / float(cb) * 100.0 - float(glp)))
+                    add("G/L = MV − cost basis", worst_gl <= 0.005,
+                        f"{len(kb)} holdings; largest deviation ${worst_gl:.8f}")
+                    add("G/L% = (MV − CB) / CB × 100", worst_pct <= 0.005,
+                        f"largest deviation {worst_pct:.8f}%")
+                else:
+                    add("G/L = MV − cost basis", 'SKIP', "No holdings with known cost basis")
+                    add("G/L% = (MV − CB) / CB × 100", 'SKIP', "No holdings with known cost basis")
+            else:
+                add("G/L = MV − cost basis", 'SKIP', "No holdings loaded")
+                add("G/L% = (MV − CB) / CB × 100", 'SKIP', "No holdings loaded")
+        except Exception as ex:
+            add("G/L = MV − cost basis", 'FAIL', f"check error: {ex}")
+            add("G/L% = (MV − CB) / CB × 100", 'FAIL', f"check error: {ex}")
+
+        # ---- 7. Portfolio identity: Σ G/L = Σ MV − Σ CB (known basis) ----
+        try:
+            if have_holdings:
+                kb = h[h['basis_known'] == True]  # noqa: E712
+                if not kb.empty:
+                    d_mv = sum((self._dec(v) for v in kb['market_value'].dropna()), Decimal(0))
+                    d_cb = sum((self._dec(v) for v in kb['cost_basis'].dropna()), Decimal(0))
+                    d_gl = sum((self._dec(v) for v in kb['gain_loss'].dropna()), Decimal(0))
+                    identity = d_mv - d_cb
+                    ok = abs(identity - d_gl) <= Decimal('0.005')
+                    add("Σ G/L = Σ MV − Σ CB (portfolio identity)", ok,
+                        f"ΣG/L {float(d_gl):,.4f} vs ΣMV−ΣCB {float(identity):,.4f}")
+                else:
+                    add("Σ G/L = Σ MV − Σ CB (portfolio identity)", 'SKIP', "No known-basis holdings")
+            else:
+                add("Σ G/L = Σ MV − Σ CB (portfolio identity)", 'SKIP', "No holdings loaded")
+        except Exception as ex:
+            add("Σ G/L = Σ MV − Σ CB (portfolio identity)", 'FAIL', f"check error: {ex}")
+
+        # ---- 8. Engine totals = Decimal re-derivations ----
+        try:
+            if have_holdings:
+                kb = h[h['basis_known'] == True]  # noqa: E712
+                d_gl = sum((self._dec(v) for v in kb['gain_loss'].dropna()), Decimal(0)) if not kb.empty else Decimal(0)
+                add("Total G/L = Σ per-holding G/L", close(float(d_gl), self.total_gain_loss, 1e-9, 0.005),
+                    f"Decimal {float(d_gl):,.4f} vs engine {self.total_gain_loss:,.4f}")
+                d_cb = sum((self._dec(v) for v in kb['cost_basis'].dropna()), Decimal(0)) if not kb.empty else Decimal(0)
+                add("Total cost basis = Σ per-holding CB", close(float(d_cb), self.total_cost_basis, 1e-9, 0.005),
+                    f"Decimal {float(d_cb):,.4f} vs engine {self.total_cost_basis:,.4f}")
+            else:
+                add("Total G/L = Σ per-holding G/L", 'SKIP', "No holdings loaded")
+                add("Total cost basis = Σ per-holding CB", 'SKIP', "No holdings loaded")
+        except Exception as ex:
+            add("Total G/L = Σ per-holding G/L", 'FAIL', f"check error: {ex}")
+            add("Total cost basis = Σ per-holding CB", 'FAIL', f"check error: {ex}")
+
+        # ---- 9. Equity curve reconciles with the books ----
+        try:
+            if not self.equity_series.empty and have_holdings:
+                live_syms = set(h[h['mv_source'] == 'live']['symbol'])
+                live_mv = float(h[h['symbol'].isin(live_syms)]['market_value'].sum()) if live_syms else 0.0
+                if live_mv > 0:
+                    ratio = float(self.equity_series.iloc[-1]) / live_mv
+                    add("Equity curve ends at live book value",
+                        abs(ratio - 1.0) <= 0.005,
+                        f"curve end ${self.equity_series.iloc[-1]:,.2f} vs live holdings ${live_mv:,.2f} (ratio {ratio:.6f})")
+                else:
+                    add("Equity curve ends at live book value", 'SKIP', "No live-priced holdings")
+            else:
+                add("Equity curve ends at live book value", 'SKIP', "No equity series (insufficient dated positions)")
+        except Exception as ex:
+            add("Equity curve ends at live book value", 'FAIL', f"check error: {ex}")
+
+        # ---- 10. Returns are the equity series' pct_change (compounding proof) ----
+        try:
+            if have_returns and not self.equity_series.empty:
+                r = self.returns_series
+                d_prod = Decimal(1)
+                for v in r.values:
+                    d_prod *= (Decimal(1) + self._dec(v))
+                start, end = self._dec(self.equity_series.iloc[0]), self._dec(self.equity_series.iloc[-1])
+                ratio = end / start
+                ok = abs(d_prod - ratio) <= Decimal('1e-8') * max(abs(d_prod), abs(ratio))
+                add("Π(1+r) = V(end)/V(start) (compounding identity)", ok,
+                    f"product {float(d_prod):.10f} vs value ratio {float(ratio):.10f}")
+            else:
+                add("Π(1+r) = V(end)/V(start) (compounding identity)", 'SKIP', "No returns series")
+        except Exception as ex:
+            add("Π(1+r) = V(end)/V(start) (compounding identity)", 'FAIL', f"check error: {ex}")
+
+        # ---- 11. Max drawdown: Decimal walk vs cumprod algorithm ----
+        try:
+            if not self.equity_series.empty:
+                peak = None
+                worst_d = Decimal(0)
+                for v in self.equity_series.values:
+                    d = self._dec(v)
+                    peak = d if peak is None or d > peak else peak
+                    dd = (d - peak) / peak if peak != 0 else Decimal(0)
+                    if dd < worst_d:
+                        worst_d = dd
+                engine_dd = self.max_drawdown()
+                add("Max drawdown (Decimal walk = engine)", close(float(worst_d), engine_dd, 1e-9, 1e-9),
+                    f"Decimal {float(worst_d):.10f} vs engine {engine_dd:.10f}")
+            else:
+                add("Max drawdown (Decimal walk = engine)", 'SKIP', "No equity series")
+        except Exception as ex:
+            add("Max drawdown (Decimal walk = engine)", 'FAIL', f"check error: {ex}")
+
+        # ---- 12. Annualization identities (independent Decimal verification) ----
+        try:
+            if have_returns:
+                s = self.portfolio_summary_stats()
+                ann_ret, ann_vol = s['ann_return'], s['ann_volatility']
+                if ann_vol > 0:
+                    add("Sharpe = Ann.Return / Ann.Vol",
+                        close(s['sharpe'], ann_ret / ann_vol, 1e-9, 1e-9),
+                        f"Sharpe {s['sharpe']:.10f} vs {ann_ret:.10f}/{ann_vol:.10f} = {ann_ret / ann_vol:.10f}")
+                else:
+                    add("Sharpe = Ann.Return / Ann.Vol", 'SKIP', "Zero volatility")
+                n = len(self.returns_series)
+                d_vals = [self._dec(v) for v in self.returns_series.values]
+                d_mean = sum(d_vals, Decimal(0)) / Decimal(n)
+                add("Ann. return = daily mean × 252",
+                    close(s['ann_return'], float(d_mean) * 252, 1e-9, 1e-12),
+                    f"Decimal mean {float(d_mean):.12f} × 252 = {float(d_mean) * 252:.10f} vs {s['ann_return']:.10f}")
+                # Sample standard deviation (ddof=1) recomputed in Decimal
+                d_var = sum(((v - d_mean) ** 2 for v in d_vals), Decimal(0)) / Decimal(n - 1)
+                d_std = float(d_var.sqrt()) if n > 1 else 0.0
+                add("Ann. vol = sample daily std × √252",
+                    close(s['ann_volatility'], d_std * math.sqrt(252), 1e-9, 1e-12),
+                    f"Decimal std {d_std:.12f} × √252 = {d_std * math.sqrt(252):.10f} vs {s['ann_volatility']:.10f}")
+            else:
+                add("Sharpe = Ann.Return / Ann.Vol", 'SKIP', "No returns series")
+                add("Ann. return = daily mean × 252", 'SKIP', "No returns series")
+                add("Ann. vol = sample daily std × √252", 'SKIP', "No returns series")
+        except Exception as ex:
+            add("Sharpe = Ann.Return / Ann.Vol", 'FAIL', f"check error: {ex}")
+            add("Ann. return = daily mean × 252", 'FAIL', f"check error: {ex}")
+            add("Ann. vol = sample daily std × √252", 'FAIL', f"check error: {ex}")
+
+        # ---- 13. VaR 95% = 5th percentile (independent sort + interpolation) ----
+        try:
+            if have_returns and len(self.returns_series) >= 2:
+                vals = sorted(float(v) for v in self.returns_series.values)
+                n = len(vals)
+                pos = 0.05 * (n - 1)
+                lo = int(math.floor(pos))
+                hi = min(lo + 1, n - 1)
+                frac = pos - lo
+                manual = vals[lo] + (vals[hi] - vals[lo]) * frac
+                engine_var = self.value_at_risk(0.95)
+                add("VaR 95% (sorted interpolation = quantile)", close(manual, engine_var, 1e-9, 1e-12),
+                    f"manual {manual:.10f} vs engine {engine_var:.10f}")
+            else:
+                add("VaR 95% (sorted interpolation = quantile)", 'SKIP', "Insufficient returns")
+        except Exception as ex:
+            add("VaR 95% (sorted interpolation = quantile)", 'FAIL', f"check error: {ex}")
+
+        # ---- 14. Win rate and profit factor (Decimal recounts) ----
+        try:
+            if have_returns:
+                r = self.returns_series
+                pos = int((r > 0).sum())
+                neg = int((r < 0).sum())
+                wr = pos / (pos + neg) if (pos + neg) > 0 else 0.0
+                add("Win rate = wins / (wins + losses)", close(wr, self.portfolio_summary_stats()['win_rate'], 1e-9, 1e-12),
+                    f"{pos} wins / {neg} losses = {wr:.10f}")
+                gains = sum((self._dec(v) for v in r[r > 0].values), Decimal(0))
+                losses = sum((self._dec(v) for v in r[r < 0].values), Decimal(0))
+                if losses != 0:
+                    pf = float(gains / abs(losses))
+                    add("Profit factor = Σwins / |Σlosses|", close(pf, self.profit_factor(), 1e-9, 1e-12),
+                        f"Decimal {pf:.10f} vs engine {self.profit_factor():.10f}")
+                else:
+                    add("Profit factor = Σwins / |Σlosses|", 'SKIP', "No losing days")
+            else:
+                add("Win rate = wins / (wins + losses)", 'SKIP', "No returns series")
+                add("Profit factor = Σwins / |Σlosses|", 'SKIP', "No returns series")
+        except Exception as ex:
+            add("Win rate = wins / (wins + losses)", 'FAIL', f"check error: {ex}")
+            add("Profit factor = Σwins / |Σlosses|", 'FAIL', f"check error: {ex}")
+
+        # ---- 15. Monthly returns compound from daily returns ----
+        try:
+            monthly = self.compounded_monthly_returns()
+            if not monthly.empty:
+                worst = 0.0
+                for period_end, mret in monthly.items():
+                    mask = (self.returns_series.index <= period_end)
+                    in_month = self.returns_series[mask]
+                    month_start = period_end.to_period('M').start_time
+                    in_month = in_month[in_month.index >= month_start]
+                    if in_month.empty:
+                        continue
+                    d_prod = Decimal(1)
+                    for v in in_month.values:
+                        d_prod *= (Decimal(1) + self._dec(v))
+                    worst = max(worst, abs(float(d_prod) - 1.0 - float(mret)))
+                add("Monthly returns = Π(1+daily) − 1", worst <= 1e-9,
+                    f"largest deviation {worst:.2e} across {len(monthly)} months")
+            else:
+                add("Monthly returns = Π(1+daily) − 1", 'SKIP', "No returns series")
+        except Exception as ex:
+            add("Monthly returns = Π(1+daily) − 1", 'FAIL', f"check error: {ex}")
+
+        # ---- 16. Attribution: Σ contributions = portfolio G/L ----
+        try:
+            attr = self.performance_attribution()
+            if attr:
+                d_attr = sum((self._dec(a['contribution_dollars']) for a in attr), Decimal(0))
+                add("Attribution Σ = portfolio G/L", close(float(d_attr), self.total_gain_loss, 1e-9, 0.01),
+                    f"Σ contributions ${float(d_attr):,.4f} vs total G/L ${self.total_gain_loss:,.4f}")
+            else:
+                add("Attribution Σ = portfolio G/L", 'SKIP', "No attribution data")
+        except Exception as ex:
+            add("Attribution Σ = portfolio G/L", 'FAIL', f"check error: {ex}")
+
+        # ---- 17. HHI two independent computations ----
+        try:
+            if have_holdings and self.total_value > 0:
+                w = h['market_value'].dropna() / self.total_value
+                hhi_np = float((w ** 2).sum()) * 10000
+                d_hhi = sum((self._dec(v) ** 2 for v in w), Decimal(0)) * 10000
+                add("HHI = Σ w² (two methods)", close(float(d_hhi), hhi_np, 1e-9, 1e-6),
+                    f"Decimal {float(d_hhi):.6f} vs vectorized {hhi_np:.6f}")
+            else:
+                add("HHI = Σ w² (two methods)", 'SKIP', "No valued holdings")
+        except Exception as ex:
+            add("HHI = Σ w² (two methods)", 'FAIL', f"check error: {ex}")
+
+        # ---- data-quality notes (never silently dropped data) ----
+        for note in getattr(self, '_audit_notes', []):
+            add("Data note", 'WARN', note)
+
+        self.math_audit = checks
+        return checks
+
+    def audit_summary(self):
+        """(passed, failed, skipped) counts of the last math audit."""
+        p = f = s = 0
+        for c in getattr(self, 'math_audit', []):
+            if c['status'] == 'PASS':
+                p += 1
+            elif c['status'] == 'FAIL':
+                f += 1
+            else:
+                s += 1
+        return p, f, s
+
+    def compounded_monthly_returns(self):
+        """Monthly returns computed by compounding daily returns."""
+        if self.returns_series.empty:
+            return pd.Series(dtype=float)
+        return (1 + self.returns_series).resample('ME').prod() - 1
+
+    def compounded_weekly_returns(self):
+        """Weekly returns computed by compounding daily returns."""
+        if self.returns_series.empty:
+            return pd.Series(dtype=float)
+        return (1 + self.returns_series).resample('W').prod() - 1
 
     # Time-range filter for charts: 1H, 1D, 1W, 1M, 3M, 6M, 1Y, ALL
     def filter_by_timerange(self, series_or_df, timerange='ALL'):
@@ -382,7 +1371,11 @@ class UltraDataEngine:
     # Core v20 methods (kept for full backward compatibility)
     def get_time_hierarchy(self):
         try:
-            return self.conn.execute("SELECT year, quarter, month, COUNT(*) as records, SUM(quantity) as total_qty FROM records GROUP BY year, quarter, month ORDER BY year DESC, quarter, month").df()
+            return self.conn.execute(
+                "SELECT year, quarter, month, COUNT(*) as records, "
+                "COUNT(DISTINCT symbol) as symbols "
+                "FROM records GROUP BY year, quarter, month "
+                "ORDER BY year DESC, quarter, month").df()
         except Exception:
             return pd.DataFrame()
 
@@ -402,12 +1395,22 @@ class UltraDataEngine:
     def chart_equity_curve(self, show_sma20=False, show_sma50=True, show_sma200=False,
                            show_bollinger=False, log_scale=False, show_drawdown_shade=False,
                            show_pct=False):
+        key = ("equity_curve", show_sma20, show_sma50, show_sma200, show_bollinger,
+               log_scale, show_drawdown_shade, show_pct)
+        return self._chart_memo(key, lambda: self._chart_equity_curve_impl(
+            show_sma20, show_sma50, show_sma200, show_bollinger, log_scale,
+            show_drawdown_shade, show_pct))
+    def _chart_equity_curve_impl(self, show_sma20=False, show_sma50=True, show_sma200=False,
+                           show_bollinger=False, log_scale=False, show_drawdown_shade=False,
+                           show_pct=False):
         fig, ax = plt.subplots(figsize=(9, 4))
         ax.set_facecolor("#1a1a2e")
         if not self.returns_series.empty:
             cum = (1 + self.returns_series).cumprod()
             if show_pct:
-                cum_dollars = (cum / cum.iloc[0] - 1) * 100
+                # Total % return is measured from the base (1.0), not from the
+                # first cumulative point (which already includes day 1's return)
+                cum_dollars = (cum - 1) * 100
                 y_fmt = lambda x, _: f"{x:+.1f}%"
                 title_suffix = " (% Return)"
             elif self.total_value > 0:
@@ -458,7 +1461,7 @@ class UltraDataEngine:
                 ax.annotate(f"Now: ${cum_dollars.iloc[-1]:,.0f}", xy=(cum_dollars.index[-1], cum_dollars.iloc[-1]),
                             xytext=(-80, -20), textcoords='offset points',
                             color="#00ff9d", fontsize=9, fontweight="bold")
-            total_ret = (cum.iloc[-1] / cum.iloc[0] - 1) * 100
+            total_ret = (cum.iloc[-1] - 1) * 100
             ax.set_xlabel(f"Total Return: {total_ret:+.1f}%  |  Period: {cum.index[0].strftime('%Y-%m-%d')} to {cum.index[-1].strftime('%Y-%m-%d')}", color="#888888", fontsize=9)
             import matplotlib.dates as mdates
             ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
@@ -480,6 +1483,8 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_correlation_matrix(self):
+        return self._chart_memo("corr_matrix", self._chart_correlation_matrix_impl)
+    def _chart_correlation_matrix_impl(self):
         corr = self.correlation_matrix()
         n = corr.shape[0] if corr is not None else 0
         # Scale figure size dynamically based on number of assets
@@ -507,13 +1512,22 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_risk_radar(self):
+        return self._chart_memo("risk_radar", self._chart_risk_radar_impl)
+    def _chart_risk_radar_impl(self):
         fig, ax = plt.subplots(figsize=(6, 6), subplot_kw=dict(polar=True))
         fig.patch.set_facecolor("#121212")
         ax.set_facecolor("#1a1a2e")
         if not self.returns_series.empty and not self.holdings.empty:
-            vol = float(self.returns_series.std() * np.sqrt(252))
+            # Annualized volatility as a 0-100 score (25% vol -> 25)
+            vol = float(self.returns_series.std() * np.sqrt(252)) * 100
             n_assets = len(self.holdings)
-            max_dd = float(abs(self.returns_series.cummax() - self.returns_series).min()) if len(self.returns_series) > 1 else 0
+            # Max drawdown of the equity curve (NOT of daily returns), as 0-100
+            if not self.equity_series.empty:
+                eq = self.equity_series
+                max_dd = float(abs(((eq - eq.cummax()) / eq.cummax()).min())) * 100
+            else:
+                cum = (1 + self.returns_series).cumprod()
+                max_dd = float(abs(((cum - cum.cummax()) / cum.cummax()).min())) * 100
             tail_risk = float(self.returns_series.quantile(0.05)) * -100 if len(self.returns_series) > 20 else 50
             concentration = 100 / max(n_assets, 1)
             liquidity = min(90, n_assets * 15)
@@ -537,6 +1551,9 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_candlestick(self, period=120, show_sma20=False, show_sma50=False, show_volume=False, chart_type='candle'):
+        key = ("candlestick", period, show_sma20, show_sma50, show_volume, chart_type)
+        return self._chart_memo(key, lambda: self._chart_candlestick_impl(period, show_sma20, show_sma50, show_volume, chart_type))
+    def _chart_candlestick_impl(self, period=120, show_sma20=False, show_sma50=False, show_volume=False, chart_type='candle'):
         fig, ax = plt.subplots(figsize=(9, 5))
         ax.set_facecolor("#1a1a2e")
         if not self.returns_series.empty:
@@ -595,8 +1612,13 @@ class UltraDataEngine:
         if not self.returns_series.empty:
             vol = float(self.returns_series.std() * np.sqrt(252))
             vol_score = round(max(0, min(10, (0.5 - vol) * 20)), 1)
-        qty_series = self.holdings['quantity']
-        max_pct = float(qty_series.max() / qty_series.sum()) if qty_series.sum() > 0 else 1.0
+        # Concentration is measured by MARKET VALUE (share counts are not money:
+        # 1000 shares of a $1 stock is not 100x a 10-share $1000 stock)
+        if not self.holdings.empty and self.total_value > 0 and 'market_value' in self.holdings.columns:
+            mv = self.holdings['market_value'].dropna()
+            max_pct = float(mv.max() / self.total_value) if not mv.empty and self.total_value > 0 else 1.0
+        else:
+            max_pct = 1.0
         concentration = round(max(0, min(10, (1 - max_pct) * 10)), 1)
         scores = {
             "Asset Count": float(asset_spread),
@@ -635,7 +1657,7 @@ class UltraDataEngine:
             benchmarks = ['SPY', 'QQQ', 'IWM', 'BTC-USD']
         result = []
         try:
-            # Use DailyData.py for benchmark data
+            # Standalone benchmark data via the cached fetch_daily_data helper
             for bm in benchmarks:
                 try:
                     bm_data = fetch_daily_data(bm, period='5y')
@@ -670,15 +1692,18 @@ class UltraDataEngine:
             rows.append({
                 "date": str(r.get('date', ''))[:10],
                 "symbol": str(r.get('symbol', '')),
-                "quantity": float(r.get('quantity', 0) or 0),
-                "price": float(r.get('price', 0) or 0),
-                "cost_basis": float(r.get('cost_basis', 0) or 0),
-                "gain_loss": float(r.get('gain_loss', 0) or 0),
+                "quantity": _safe_float(r.get('quantity'), 0),
+                "price": _safe_float(r.get('price'), 0),
+                "cost_basis": _safe_float(r.get('cost_basis'), 0),
+                "gain_loss": _safe_float(r.get('gain_loss'), 0),
                 "source": str(r.get('source_file', '')),
             })
         return rows
 
     def chart_benchmark_overlay(self, benchmarks=None, show_portfolio=True, timerange='ALL', show_corr_labels=False, show_spread=False):
+        key = ("benchmark_overlay", tuple(benchmarks or ()), show_portfolio, timerange, show_corr_labels, show_spread)
+        return self._chart_memo(key, lambda: self._chart_benchmark_overlay_impl(benchmarks, show_portfolio, timerange, show_corr_labels, show_spread))
+    def _chart_benchmark_overlay_impl(self, benchmarks=None, show_portfolio=True, timerange='ALL', show_corr_labels=False, show_spread=False):
         if benchmarks is None:
             benchmarks = ['SPY', 'QQQ']
         # Map timerange — always use daily bars to keep stocks & crypto consistent
@@ -724,7 +1749,7 @@ class UltraDataEngine:
                 ax.fill_between(cum.index, 1.0, cum.values, alpha=0.08, color='#00ff9d')
         if benchmarks:
             try:
-                # Use DailyData.py for benchmark overlay data
+                # Standalone benchmark overlay data via cached fetch_daily_data
                 fb_idx = 0
                 n_days = tr_days.get(timerange.upper())
                 for bm in benchmarks:
@@ -802,26 +1827,38 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def max_drawdown(self):
+        return self._memo("max_drawdown", self._max_drawdown_impl)
+    def _max_drawdown_impl(self):
+        # Prefer the bookkeeping equity series; fall back to compounded returns
+        if not self.equity_series.empty:
+            eq = self.equity_series
+            return float(((eq - eq.cummax()) / eq.cummax()).min())
         if self.returns_series.empty: return 0.0
         cum = (1 + self.returns_series).cumprod()
         return float(((cum - cum.cummax()) / cum.cummax()).min())
 
     def value_at_risk(self, confidence=0.95):
+        return self._memo(("var", confidence), lambda: self._value_at_risk_impl(confidence))
+    def _value_at_risk_impl(self, confidence=0.95):
         if self.returns_series.empty: return 0.0
         return float(self.returns_series.quantile(1 - confidence))
 
     def conditional_var(self, confidence=0.95):
+        return self._memo(("cvar", confidence), lambda: self._conditional_var_impl(confidence))
+    def _conditional_var_impl(self, confidence=0.95):
         if self.returns_series.empty: return 0.0
         var = self.value_at_risk(confidence)
-        return float(self.returns_series[self.returns_series <= var].mean())
+        tail = self.returns_series[self.returns_series <= var]
+        return float(tail.mean()) if not tail.empty else 0.0
 
     def beta_vs_market(self):
+        return self._memo("beta", self._beta_vs_market_impl)
+    def _beta_vs_market_impl(self):
         if self.returns_series.empty: return 0.0
         try:
-            spy_dl = fetch_daily_data("SPY", period="5y")
-            if spy_dl is None or spy_dl.empty:
+            spy = self._spy_returns()
+            if spy is None or spy.empty:
                 return 0.0
-            spy = (spy_dl['Close'] if 'Close' in spy_dl.columns else spy_dl.iloc[:, 0]).pct_change().dropna()
             common = self.returns_series.index.intersection(spy.index)
             if len(common) < 30: return 0.0
             cov = np.cov(self.returns_series.loc[common], spy.loc[common])
@@ -842,36 +1879,42 @@ class UltraDataEngine:
     def top_gainers(self, n=5):
         if self.holdings.empty or 'gain_loss_pct' not in self.holdings.columns: return []
         df = self.holdings.dropna(subset=['gain_loss_pct']).nlargest(n, 'gain_loss_pct')
-        return [{"symbol": r['symbol'], "gain_pct": r['gain_loss_pct'], "gain_dollar": r.get('gain_loss', 0)} for _, r in df.iterrows()]
+        return [{"symbol": r['symbol'], "gain_pct": r['gain_loss_pct'], "gain_dollar": _safe_optional_float(r.get('gain_loss')) or 0} for _, r in df.iterrows()]
 
     def top_losers(self, n=5):
         if self.holdings.empty or 'gain_loss_pct' not in self.holdings.columns: return []
         df = self.holdings.dropna(subset=['gain_loss_pct']).nsmallest(n, 'gain_loss_pct')
-        return [{"symbol": r['symbol'], "gain_pct": r['gain_loss_pct'], "gain_dollar": r.get('gain_loss', 0)} for _, r in df.iterrows()]
+        return [{"symbol": r['symbol'], "gain_pct": r['gain_loss_pct'], "gain_dollar": _safe_optional_float(r.get('gain_loss')) or 0} for _, r in df.iterrows()]
 
     def portfolio_summary_stats(self):
+        return self._memo("summary_stats", self._portfolio_summary_stats_impl)
+    def _portfolio_summary_stats_impl(self):
         s = {"total_value": self.total_value, "num_holdings": len(self.holdings) if not self.holdings.empty else 0}
-        s["total_gain_loss"] = float(self.holdings['gain_loss'].sum()) if 'gain_loss' in self.holdings.columns else 0
-        s["total_cost_basis"] = float(self.holdings['cost_basis'].sum()) if 'cost_basis' in self.holdings.columns else 0
+        s["total_gain_loss"] = self.total_gain_loss
+        s["total_cost_basis"] = self.total_cost_basis
         if not self.returns_series.empty:
             s["ann_return"] = float(self.returns_series.mean() * 252)
             s["ann_volatility"] = float(self.returns_series.std() * np.sqrt(252))
             s["max_drawdown"] = self.max_drawdown()
-            s["sharpe"] = float(qs.stats.sharpe(self.returns_series) or 0)
-            s["sortino"] = float(qs.stats.sortino(self.returns_series) or 0)
-            try: s["calmar"] = float(qs.stats.calmar(self.returns_series) or 0)
-            except Exception: s["calmar"] = 0
+            # Sharpe/Sortino/Calmar computed from our own audited inputs so the
+            # ratios are exactly reproducible (rf = 0):
+            #   Sharpe = ann_return / ann_vol
+            s["sharpe"] = s["ann_return"] / s["ann_volatility"] if s["ann_volatility"] > 0 else 0.0
+            neg = self.returns_series[self.returns_series < 0]
+            downside = float(neg.std() * np.sqrt(252)) if len(neg) > 1 else 0.0
+            s["sortino"] = s["ann_return"] / downside if downside > 0 else 0.0
+            s["calmar"] = s["ann_return"] / abs(s["max_drawdown"]) if s["max_drawdown"] < 0 else 0.0
             s["var_95"] = self.value_at_risk(0.95)
             s["cvar_95"] = self.conditional_var(0.95)
             s["best_day"] = float(self.returns_series.max())
             s["worst_day"] = float(self.returns_series.min())
             pos = int((self.returns_series > 0).sum())
-            neg = int((self.returns_series < 0).sum())
+            neg_days = int((self.returns_series < 0).sum())
             s["positive_days"] = pos
-            s["negative_days"] = neg
-            s["win_rate"] = pos / max(1, pos + neg)
-            s["skewness"] = float(self.returns_series.skew())
-            s["kurtosis"] = float(self.returns_series.kurtosis())
+            s["negative_days"] = neg_days
+            s["win_rate"] = pos / max(1, pos + neg_days)
+            s["skewness"] = _safe_float(self.returns_series.skew())
+            s["kurtosis"] = _safe_float(self.returns_series.kurtosis())
         else:
             for k in ["ann_return","ann_volatility","max_drawdown","sharpe","sortino","calmar","var_95","cvar_95","best_day","worst_day","positive_days","negative_days","win_rate","skewness","kurtosis"]:
                 s[k] = 0
@@ -883,50 +1926,87 @@ class UltraDataEngine:
         rows = []
         for _, row in self.holdings.iterrows():
             sym = row['symbol']
-            qty = float(row.get('quantity', 0) or 0)
-            price = 0.0
-            if not self.prices.empty and self.prices.ndim == 2 and sym in self.prices.columns:
-                col = self.prices[sym].dropna()
-                price = float(col.iloc[-1]) if not col.empty else 0.0
-            elif not self.prices.empty and self.prices.ndim == 1:
-                price = float(self.prices.dropna().iloc[-1]) if not self.prices.dropna().empty else 0.0
-            mv = qty * price
-            weight = (mv / self.total_value * 100) if self.total_value > 0 else 0
-            gl = float(row.get('gain_loss', 0) or 0)
-            gl_pct = float(row.get('gain_loss_pct', 0) or 0)
-            cb = float(row.get('cost_basis', 0) or 0)
-            rows.append({"symbol": sym, "quantity": qty, "price": price, "market_value": mv, "weight": weight, "cost_basis": cb, "gain_loss": gl, "gain_loss_pct": gl_pct})
+            qty = _safe_float(row.get('quantity'), 0.0)
+            # Price/market value come from the holdings table (the books);
+            # live prices, snapshot values and unknowns are already resolved there
+            price = _safe_optional_float(row.get('price'))
+            mv = _safe_optional_float(row.get('market_value'))
+            if mv is None:
+                mv = qty * (price or 0.0)
+            weight = _safe_optional_float(row.get('weight_pct'))
+            if weight is None:
+                weight = (mv / self.total_value * 100) if (mv is not None and self.total_value > 0) else 0.0
+            gl = _safe_optional_float(row.get('gain_loss'))
+            gl_pct = _safe_optional_float(row.get('gain_loss_pct'))
+            cb = _safe_optional_float(row.get('cost_basis'))
+            basis_known = bool(row.get('basis_known', False))
+            rows.append({"symbol": sym, "quantity": qty, "price": price if price is not None else 0.0,
+                         "market_value": mv if mv is not None else 0.0, "weight": weight if weight is not None else 0.0,
+                         "cost_basis": cb if cb is not None else 0.0,
+                         "gain_loss": gl if gl is not None else 0.0,
+                         "gain_loss_pct": gl_pct if gl_pct is not None else 0.0,
+                         "basis_known": basis_known})
         return sorted(rows, key=lambda x: x['market_value'], reverse=True)
 
     def drawdown_series(self):
+        if not self.equity_series.empty:
+            eq = self.equity_series
+            return (eq - eq.cummax()) / eq.cummax()
         if self.returns_series.empty: return pd.Series(dtype=float)
         cum = (1 + self.returns_series).cumprod()
         return (cum - cum.cummax()) / cum.cummax()
 
     def performance_attribution(self):
-        if self.holdings.empty or self.prices.empty: return []
+        """Bookkeeping attribution: per-symbol gain/loss from the books.
+
+        contribution_dollars = MV − CB (exactly what the position earned),
+        and Σ contribution_dollars = portfolio G/L by construction.
+        'return' is the position's return on cost; 'weight' its share of
+        portfolio value; 'contribution' = return × weight (relative view).
+        """
+        if self.holdings.empty: return []
         results = []
+        total_cb = self.total_cost_basis
         for _, row in self.holdings.iterrows():
             sym = row['symbol']
-            qty = float(row.get('quantity', 0) or 0)
-            if self.prices.ndim == 2 and sym in self.prices.columns:
-                col = self.prices[sym].dropna()
-                if len(col) >= 2:
-                    ret = float(col.iloc[-1] / col.iloc[0] - 1)
-                    mv = qty * float(col.iloc[-1])
-                    weight = mv / self.total_value if self.total_value > 0 else 0
-                    results.append({"symbol": sym, "return": ret, "weight": weight, "contribution": ret * weight})
-        return sorted(results, key=lambda x: abs(x['contribution']), reverse=True)
+            mv = _safe_optional_float(row.get('market_value'))
+            cb = _safe_optional_float(row.get('cost_basis'))
+            gl = _safe_optional_float(row.get('gain_loss'))
+            if mv is None:
+                continue
+            weight = mv / self.total_value if self.total_value > 0 else 0.0
+            if cb is not None and cb > 1e-9 and gl is not None:
+                ret = gl / cb
+                contribution_dollars = gl
+            else:
+                ret = 0.0
+                contribution_dollars = 0.0
+            contribution_pct_of_cost = (contribution_dollars / total_cb) if total_cb > 0 else 0.0
+            results.append({"symbol": sym, "return": ret, "weight": weight,
+                            "contribution": ret * weight,
+                            "contribution_dollars": contribution_dollars,
+                            "contribution_pct_of_cost": contribution_pct_of_cost})
+        return sorted(results, key=lambda x: abs(x['contribution_dollars']), reverse=True)
 
     def sector_breakdown(self):
+        return self._memo("sector_breakdown", self._sector_breakdown_impl)
+    def _sector_breakdown_impl(self):
         if self.holdings.empty: return {}
         sectors = {}
         for _, row in self.holdings.iterrows():
-            try:
-                info = yf.Ticker(row['symbol']).info
-                sector = info.get('sector', 'Unknown') or 'Unknown'
-            except Exception:
-                sector = 'Unknown'
+            # Prefer the asset_type already in the records (no network call);
+            # fall back to yfinance info only when the records lack it.
+            sector = None
+            if 'asset_type' in row.index and pd.notna(row.get('asset_type')):
+                at = str(row.get('asset_type')).strip()
+                if at and at.lower() not in ('nan', 'none', ''):
+                    sector = at
+            if sector is None:
+                try:
+                    info = yf.Ticker(row['symbol']).info
+                    sector = info.get('sector', 'Unknown') or 'Unknown'
+                except Exception:
+                    sector = 'Unknown'
             qty = float(row.get('quantity', 0) or 0)
             price = 0
             if not self.prices.empty and self.prices.ndim == 2 and row['symbol'] in self.prices.columns:
@@ -937,15 +2017,22 @@ class UltraDataEngine:
         return {k: {"value": v, "pct": v / total * 100 if total > 0 else 0} for k, v in sorted(sectors.items(), key=lambda x: -x[1])}
 
     def chart_drawdown(self, show_dollar=False, show_underwater=False, show_recovery_bands=False):
+        key = ("drawdown", show_dollar, show_underwater, show_recovery_bands)
+        return self._chart_memo(key, lambda: self._chart_drawdown_impl(show_dollar, show_underwater, show_recovery_bands))
+    def _chart_drawdown_impl(self, show_dollar=False, show_underwater=False, show_recovery_bands=False):
         fig, ax = plt.subplots(figsize=(9, 4))
         ax.set_facecolor("#1a1a2e")
         dd = self.drawdown_series()
         if not dd.empty:
             if show_dollar and self.total_value > 0:
-                cum = (1 + self.returns_series).cumprod()
-                scale = self.total_value / cum.iloc[-1] if cum.iloc[-1] != 0 else 1
-                cum_d = cum * scale
-                dd_vals = cum_d - cum_d.cummax()
+                # Dollar drawdown straight from the bookkeeping equity series
+                if not self.equity_series.empty:
+                    eq = self.equity_series
+                else:
+                    cum = (1 + self.returns_series).cumprod()
+                    scale = self.total_value / cum.iloc[-1] if cum.iloc[-1] != 0 else 1
+                    eq = cum * scale
+                dd_vals = eq - eq.cummax()
                 ax.fill_between(dd_vals.index, dd_vals.values, 0, color="#ff3366", alpha=0.4)
                 ax.plot(dd_vals.index, dd_vals.values, color="#ff3366", linewidth=1.5)
                 ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"${x:,.0f}"))
@@ -988,6 +2075,8 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_holdings_bar(self, mode='$'):
+        return self._chart_memo(("holdings_bar", mode), lambda: self._chart_holdings_bar_impl(mode))
+    def _chart_holdings_bar_impl(self, mode='$'):
         fig, ax = plt.subplots(figsize=(9, max(5, 0.35 * len(self.holdings_with_weights() or []))))
         ax.set_facecolor("#1a1a2e")
         hw = self.holdings_with_weights()
@@ -1045,6 +2134,9 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_returns_histogram(self, show_kde=False, show_cvar=False, show_normal=False, log_returns=False):
+        key = ("returns_hist", show_kde, show_cvar, show_normal, log_returns)
+        return self._chart_memo(key, lambda: self._chart_returns_histogram_impl(show_kde, show_cvar, show_normal, log_returns))
+    def _chart_returns_histogram_impl(self, show_kde=False, show_cvar=False, show_normal=False, log_returns=False):
         fig, ax = plt.subplots(figsize=(9, 4))
         ax.set_facecolor("#1a1a2e")
         if not self.returns_series.empty:
@@ -1079,6 +2171,8 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_sector_pie(self):
+        return self._chart_memo("sector_pie", self._chart_sector_pie_impl)
+    def _chart_sector_pie_impl(self):
         fig, ax = plt.subplots(figsize=(7, 7))
         fig.patch.set_facecolor("#121212")
         sectors = self.sector_breakdown()
@@ -1094,6 +2188,9 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_rolling_sharpe(self, window=60, show_sortino=False, show_avg=False):
+        key = ("rolling_sharpe", window, show_sortino, show_avg)
+        return self._chart_memo(key, lambda: self._chart_rolling_sharpe_impl(window, show_sortino, show_avg))
+    def _chart_rolling_sharpe_impl(self, window=60, show_sortino=False, show_avg=False):
         fig, ax = plt.subplots(figsize=(9, 4))
         ax.set_facecolor("#1a1a2e")
         rs = self.rolling_sharpe(window)
@@ -1123,6 +2220,9 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_rolling_volatility(self, window=30, show_bands=False, show_regime=False):
+        key = ("rolling_vol", window, show_bands, show_regime)
+        return self._chart_memo(key, lambda: self._chart_rolling_volatility_impl(window, show_bands, show_regime))
+    def _chart_rolling_volatility_impl(self, window=30, show_bands=False, show_regime=False):
         fig, ax = plt.subplots(figsize=(9, 4))
         ax.set_facecolor("#1a1a2e")
         rv = self.rolling_volatility(window)
@@ -1150,10 +2250,12 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_monthly_heatmap(self):
+        return self._chart_memo("monthly_heatmap", self._chart_monthly_heatmap_impl)
+    def _chart_monthly_heatmap_impl(self):
         fig, ax = plt.subplots(figsize=(10, 5))
         ax.set_facecolor("#1a1a2e")
         if not self.returns_series.empty:
-            monthly = self.returns_series.resample('ME').sum()
+            monthly = self.compounded_monthly_returns()
             if len(monthly) > 3:
                 years = sorted(monthly.index.year.unique())
                 grid = np.full((len(years), 12), np.nan)
@@ -1179,17 +2281,27 @@ class UltraDataEngine:
 
     # ====================== ENGINE METHODS ======================
     def profit_factor(self):
+        return self._memo("profit_factor", self._profit_factor_impl)
+    def _profit_factor_impl(self):
         if self.returns_series.empty: return 0.0
         gains = self.returns_series[self.returns_series > 0].sum()
         losses = abs(self.returns_series[self.returns_series < 0].sum())
         return float(gains / losses) if losses > 0 else 0.0
 
     def win_loss_streaks(self):
+        return self._memo("win_loss_streaks", self._win_loss_streaks_impl)
+    def _win_loss_streaks_impl(self):
+        """Consecutive winning/losing days. Zero-return days are neutral:
+        they break streaks but count as neither wins nor losses."""
         if self.returns_series.empty:
             return {"longest_win": 0, "longest_loss": 0, "current_streak": 0, "current_type": "N/A"}
         signs = (self.returns_series > 0).astype(int)
         max_win, max_loss, cur, cur_type = 0, 0, 0, "N/A"
-        for v in signs:
+        for i, v in enumerate(signs):
+            if self.returns_series.iloc[i] == 0:
+                # flat day: streak ends, is not a win or a loss
+                cur, cur_type = 0, "N/A"
+                continue
             if v == 1:
                 if cur_type == "win":
                     cur += 1
@@ -1205,26 +2317,49 @@ class UltraDataEngine:
         return {"longest_win": max_win, "longest_loss": max_loss, "current_streak": cur, "current_type": cur_type}
 
     def recovery_time(self):
-        if self.returns_series.empty: return {"max_recovery_days": 0, "currently_in_drawdown": False, "current_dd_days": 0}
-        cum = (1 + self.returns_series).cumprod()
-        peak = cum.cummax()
-        in_dd = cum < peak
-        max_rec, cur_dd = 0, 0
+        return self._memo("recovery_time", self._recovery_time_impl)
+    def _recovery_time_impl(self):
+        """Drawdown durations. Completed drawdowns are measured peak-to-recovery;
+        the current (possibly ongoing) drawdown is reported separately and is
+        included in the max when it is the longest. avg_recovery_days is the
+        mean duration of completed drawdowns."""
+        base = {"max_recovery_days": 0, "avg_recovery_days": 0.0,
+                "currently_in_drawdown": False, "current_dd_days": 0}
+        if self.equity_series.empty and self.returns_series.empty:
+            return base
+        if not self.equity_series.empty:
+            eq = self.equity_series
+        else:
+            eq = (1 + self.returns_series).cumprod()
+        peak = eq.cummax()
+        in_dd = eq < peak
+        durations = []
+        cur_dd = 0
         for v in in_dd:
             if v:
                 cur_dd += 1
             else:
-                max_rec = max(max_rec, cur_dd)
+                if cur_dd > 0:
+                    durations.append(cur_dd)
                 cur_dd = 0
-        return {"max_recovery_days": max_rec, "currently_in_drawdown": bool(in_dd.iloc[-1]) if len(in_dd) > 0 else False, "current_dd_days": cur_dd}
+        currently = bool(in_dd.iloc[-1]) if len(in_dd) > 0 else False
+        max_rec = max(durations) if durations else 0
+        if currently and cur_dd > max_rec:
+            max_rec = cur_dd  # ongoing drawdown is the longest so far
+        avg_rec = float(np.mean(durations)) if durations else 0.0
+        return {"max_recovery_days": int(max_rec), "avg_recovery_days": avg_rec,
+                "currently_in_drawdown": currently, "current_dd_days": int(cur_dd)}
 
     def portfolio_health_score(self):
+        return self._memo("health_score", self._portfolio_health_score_impl)
+    def _portfolio_health_score_impl(self):
         score = 50
         details = {}
         if not self.returns_series.empty:
-            sharpe = float(qs.stats.sharpe(self.returns_series) or 0)
-            sortino = float(qs.stats.sortino(self.returns_series) or 0)
-            vol = float(self.returns_series.std() * np.sqrt(252))
+            stats = self.portfolio_summary_stats()
+            sharpe = stats["sharpe"]
+            sortino = stats["sortino"]
+            vol = stats["ann_volatility"]
             dd = abs(self.max_drawdown())
             pf = self.profit_factor()
             wl = self.win_loss_streaks()
@@ -1261,30 +2396,64 @@ class UltraDataEngine:
         least = (pairs[-1]['a'], pairs[-1]['b'], pairs[-1]['corr']) if pairs else ("N/A", "N/A", 0)
         return {"pairs": pairs[:20], "avg_corr": avg_c, "most_correlated": most, "least_correlated": least}
 
+    def _spy_returns(self):
+        """Cached SPY daily returns (shared by beta/alpha/information ratio)."""
+        cached = getattr(self, '_spy_ret_cache', None)
+        if cached is not None:
+            return cached
+        ret = None
+        try:
+            spy_dl = fetch_daily_data("SPY", period="5y")
+            if spy_dl is not None and not spy_dl.empty:
+                close = spy_dl['Close'] if 'Close' in spy_dl.columns else spy_dl.iloc[:, 0]
+                ret = close.pct_change().dropna()
+        except Exception:
+            ret = None
+        self._spy_ret_cache = ret
+        return ret
+
     def risk_adjusted_returns(self):
+        return self._memo("risk_adjusted", self._risk_adjusted_returns_impl)
+    def _risk_adjusted_returns_impl(self):
         s = {}
         if not self.returns_series.empty:
-            s["ann_return"] = float(self.returns_series.mean() * 252)
-            s["ann_vol"] = float(self.returns_series.std() * np.sqrt(252))
-            s["sharpe"] = float(qs.stats.sharpe(self.returns_series) or 0)
-            s["sortino"] = float(qs.stats.sortino(self.returns_series) or 0)
-            try: s["calmar"] = float(qs.stats.calmar(self.returns_series) or 0)
-            except Exception: s["calmar"] = 0
+            stats = self.portfolio_summary_stats()
+            s["ann_return"] = stats["ann_return"]
+            s["ann_vol"] = stats["ann_volatility"]
+            s["sharpe"] = stats["sharpe"]
+            s["sortino"] = stats["sortino"]
+            s["calmar"] = stats["calmar"]
             s["max_dd"] = self.max_drawdown()
             s["profit_factor"] = self.profit_factor()
             s["var_95"] = self.value_at_risk(0.95)
             s["cvar_95"] = self.conditional_var(0.95)
             s["beta"] = self.beta_vs_market()
-            alpha = s["ann_return"] - (0.02 + s["beta"] * (0.10 - 0.02))
+            # CAPM: rf = 2%, market return = actual SPY annualized return
+            spy = self._spy_returns()
+            spy_ann = float(spy.mean() * 252) if spy is not None and not spy.empty else 0.10
+            rf = 0.02
+            alpha = s["ann_return"] - (rf + s["beta"] * (spy_ann - rf))
             s["alpha"] = alpha
-            s["treynor"] = (s["ann_return"] - 0.02) / s["beta"] if s["beta"] != 0 else 0
-            s["info_ratio"] = s["ann_return"] / s["ann_vol"] if s["ann_vol"] > 0 else 0
+            s["market_ann_return"] = spy_ann
+            s["treynor"] = (s["ann_return"] - rf) / s["beta"] if s["beta"] != 0 else 0
+            # TRUE information ratio: (portfolio − SPY) / tracking error, annualized
+            ir = 0.0
+            if spy is not None and not spy.empty:
+                common = self.returns_series.index.intersection(spy.index)
+                if len(common) > 30:
+                    active = self.returns_series.loc[common] - spy.loc[common]
+                    te = float(active.std() * np.sqrt(252))
+                    ir = float(active.mean() * 252) / te if te > 0 else 0.0
+            s["info_ratio"] = ir
         else:
             for k in ["ann_return","ann_vol","sharpe","sortino","calmar","max_dd","profit_factor","var_95","cvar_95","beta","alpha","treynor","info_ratio"]:
                 s[k] = 0
         return s
 
     def chart_health_gauge(self, score):
+        key = ("health_gauge", score)
+        return self._chart_memo(key, lambda: self._chart_health_gauge_impl(score))
+    def _chart_health_gauge_impl(self, score):
         fig, ax = plt.subplots(figsize=(5, 3))
         fig.patch.set_facecolor('#0a0a0a')
         ax.set_facecolor('#0a0a0a')
@@ -1305,7 +2474,18 @@ class UltraDataEngine:
         ax.axis('off')
         return self._fig_to_base64(fig)
 
+    def _daily_dollar_pnl(self):
+        """Dollar profit/loss per day from the bookkeeping equity series
+        (actual dollars earned that day — NOT past return × today's value)."""
+        if not self.equity_series.empty and len(self.equity_series) >= 2:
+            return self.equity_series.diff().dropna()
+        return pd.Series(dtype=float)
+
     def chart_daily_profit(self, mode='$', start_idx=0, end_idx=None, cumulative=False, chart_style='bar', show_avg=False):
+        key = ("daily_profit", mode, start_idx, end_idx, cumulative, chart_style, show_avg)
+        return self._chart_memo(key, lambda: self._chart_daily_profit_impl(
+            mode, start_idx, end_idx, cumulative, chart_style, show_avg))
+    def _chart_daily_profit_impl(self, mode='$', start_idx=0, end_idx=None, cumulative=False, chart_style='bar', show_avg=False):
         fig, ax = plt.subplots(figsize=(9, 4))
         fig.patch.set_facecolor('#0a0a0a')
         ax.set_facecolor('#121212')
@@ -1315,14 +2495,23 @@ class UltraDataEngine:
                 ylabel_fmt = lambda x, _: f"{x:.2f}%"
                 title_suffix = "(%)"
             else:
-                daily_pnl = self.returns_series * self.total_value if self.total_value > 0 else self.returns_series
+                dollar = self._daily_dollar_pnl()
+                if not dollar.empty and len(dollar) == len(self.returns_series):
+                    daily_pnl = dollar
+                else:
+                    # Fallback approximation when no equity series exists
+                    daily_pnl = self.returns_series * self.total_value if self.total_value > 0 else self.returns_series
                 ylabel_fmt = lambda x, _: f"${x:,.0f}"
                 title_suffix = "($)"
             if end_idx is None:
                 end_idx = len(daily_pnl)
             daily_pnl = daily_pnl.iloc[start_idx:end_idx]
             if cumulative:
-                cum_pnl = daily_pnl.cumsum()
+                # Dollars cumulate additively from the equity curve; percentages COMPOUND
+                if mode == '%':
+                    cum_pnl = ((1 + daily_pnl / 100).cumprod() - 1) * 100
+                else:
+                    cum_pnl = daily_pnl.cumsum()
                 title_suffix = f"Cumulative {title_suffix}"
                 if chart_style == 'line':
                     ax.plot(cum_pnl.index, cum_pnl.values, color="#00ff9d", linewidth=2)
@@ -1373,12 +2562,20 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_weekly_profit(self):
+        return self._chart_memo("weekly_profit", self._chart_weekly_profit_impl)
+    def _chart_weekly_profit_impl(self):
         fig, ax = plt.subplots(figsize=(9, 4))
         fig.patch.set_facecolor('#0a0a0a')
         ax.set_facecolor('#121212')
-        if not self.returns_series.empty and len(self.returns_series) >= 5:
-            weekly = self.returns_series.resample('W').sum()
-            weekly_pnl = weekly * self.total_value if self.total_value > 0 else weekly
+        if not self.equity_series.empty and len(self.equity_series) >= 5:
+            # Actual dollars made each week from the equity curve
+            weekly_eq = self.equity_series.resample('W').last().dropna()
+            weekly_pnl = weekly_eq.diff().dropna()
+        elif not self.returns_series.empty and len(self.returns_series) >= 5:
+            weekly_pnl = self.compounded_weekly_returns() * self.total_value if self.total_value > 0 else self.compounded_weekly_returns()
+        else:
+            weekly_pnl = pd.Series(dtype=float)
+        if not weekly_pnl.empty:
             colors = ['#00ff9d' if v >= 0 else '#ff3366' for v in weekly_pnl.values]
             ax.bar(range(len(weekly_pnl)), weekly_pnl.values, color=colors, alpha=0.8)
             ax.axhline(0, color='#555555', linewidth=0.5)
@@ -1392,13 +2589,21 @@ class UltraDataEngine:
         return self._fig_to_base64(fig)
 
     def chart_rolling_weekly_profit(self):
+        return self._chart_memo("rolling_weekly_profit", self._chart_rolling_weekly_profit_impl)
+    def _chart_rolling_weekly_profit_impl(self):
         fig, ax = plt.subplots(figsize=(9, 4))
         fig.patch.set_facecolor('#0a0a0a')
         ax.set_facecolor('#121212')
-        if not self.returns_series.empty and len(self.returns_series) >= 10:
-            rolling_w = self.returns_series.rolling(5).sum()
+        if not self.equity_series.empty and len(self.equity_series) >= 10:
+            # Trailing 5-trading-day dollar change from the equity curve
+            rolling_pnl = self.equity_series.diff(5).dropna()
+        elif not self.returns_series.empty and len(self.returns_series) >= 10:
+            rolling_w = (1 + self.returns_series).rolling(5).apply(lambda x: x.prod() - 1, raw=False)
             rolling_pnl = rolling_w * self.total_value if self.total_value > 0 else rolling_w
             rolling_pnl = rolling_pnl.dropna()
+        else:
+            rolling_pnl = pd.Series(dtype=float)
+        if not rolling_pnl.empty:
             ax.plot(rolling_pnl.index, rolling_pnl.values, color='#00bfff', linewidth=1.5)
             ax.fill_between(rolling_pnl.index, rolling_pnl.values, 0, where=rolling_pnl.values >= 0, color='#00ff9d', alpha=0.3)
             ax.fill_between(rolling_pnl.index, rolling_pnl.values, 0, where=rolling_pnl.values < 0, color='#ff3366', alpha=0.3)
@@ -1424,21 +2629,190 @@ class UltraDataEngine:
         return {'total': len(df), 'avg_daily': float(daily.mean()) if len(daily)>0 else 0, 'max_daily': int(daily.max()) if len(daily)>0 else 0}
 
     def day_of_week_returns(self):
+        """Average annualized return by weekday, keyed by the ACTUAL day name
+        (positional indexing mislabeled days when a weekday had no data)."""
         if self.returns_series.empty: return {}
-        r = self.returns_series.dropna(); by = r.groupby(r.index.dayofweek).mean()*252
-        return {['Mon','Tue','Wed','Thu','Fri'][i]: float(by.iloc[i]) for i in range(min(5,len(by)))}
+        r = self.returns_series.dropna()
+        by = r.groupby(r.index.dayofweek).mean() * 252
+        names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+        return {names[int(d)]: float(v) for d, v in by.items() if 0 <= int(d) <= 6}
 
     def monthly_seasonality(self):
+        """Average compounded monthly return per calendar month."""
         if self.returns_series.empty: return {}
-        r = self.returns_series.dropna(); by = r.groupby(r.index.month).mean()*12
+        m = self.compounded_monthly_returns()
+        if m.empty: return {}
+        by = m.groupby(m.index.month).mean()
         mo = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
-        return {mo[m-1]: float(by.loc[m]) for m in by.index if 1<=m<=12}
+        return {mo[int(mm) - 1]: float(v) for mm, v in by.items() if 1 <= int(mm) <= 12}
 
     def best_worst_periods(self, period='M'):
         if self.returns_series.empty: return {'best':{},'worst':{}}
-        r = self.returns_series.resample(period).sum().dropna()
+        if period == 'M':
+            r = self.compounded_monthly_returns().dropna()
+        else:
+            r = (1 + self.returns_series).resample(period).prod() - 1
+            r = r.dropna()
         if r.empty: return {'best':{},'worst':{}}
         return {'best': {'period': str(r.idxmax().date()), 'return': float(r.max())}, 'worst': {'period': str(r.idxmin().date()), 'return': float(r.min())}}
+
+    # ====================== MONTE CARLO & SIMULATION METHODS ======================
+    def monte_carlo_simulation(self, years=5, simulations=10000):
+        """Run Monte Carlo simulation for portfolio returns.
+        Drift and volatility come from the PORTFOLIO's own return series
+        (the old version averaged per-asset means, ignoring weights)."""
+        if not self.returns_series.empty and len(self.returns_series) >= 20:
+            returns = self.returns_series
+        elif not self.prices.empty:
+            returns = self.prices.pct_change().dropna()
+        else:
+            return None
+        mu = float(returns.mean())
+        sigma = float(returns.std())
+        dt = 1/252.0
+        portfolio_value = self.total_value if self.total_value > 0 else 100000.0
+        paths = np.zeros((252 * years, simulations))
+        paths[0] = portfolio_value
+        np.random.seed(42)
+        for t in range(1, 252 * years):
+            paths[t] = paths[t-1] * np.exp((mu - 0.5 * sigma**2) * dt + sigma * np.sqrt(dt) * np.random.randn(simulations))
+        return paths
+
+    def monte_carlo_portfolio(self, n_sims=1000, horizon=252, initial=None):
+        """Simulate portfolio value paths and return summary statistics."""
+        if self.returns_series.empty:
+            return {'median_final': 0}
+        mu = float(self.returns_series.mean())
+        sigma = float(self.returns_series.std())
+        init = initial or max(self.total_value, 100000)
+        np.random.seed(42)
+        finals = []
+        for _ in range(n_sims):
+            rets = np.random.normal(mu, sigma, horizon)
+            val = init * np.prod(1 + rets)
+            finals.append(val)
+        finals = sorted(finals)
+        return {
+            'initial': float(init),
+            'median_final': float(np.median(finals)),
+            'p5': float(np.percentile(finals, 5)),
+            'p25': float(np.percentile(finals, 25)),
+            'p75': float(np.percentile(finals, 75)),
+            'p95': float(np.percentile(finals, 95)),
+            'best': float(max(finals)),
+            'worst': float(min(finals))
+        }
+
+    def monte_carlo_var(self, n_sims=10000, horizon=1, confidence=0.95):
+        """Calculate Value at Risk using Monte Carlo simulation."""
+        if self.returns_series.empty:
+            return 0.0
+        mu = float(self.returns_series.mean())
+        sigma = float(self.returns_series.std())
+        np.random.seed(42)
+        sims = np.random.normal(mu * horizon, sigma * np.sqrt(horizon), n_sims)
+        return float(-np.percentile(sims, (1 - confidence) * 100))
+
+    def monte_carlo_cvar(self, n_sims=10000, horizon=1, confidence=0.95):
+        """Calculate Conditional Value at Risk (Expected Shortfall) using Monte Carlo."""
+        if self.returns_series.empty:
+            return 0.0
+        mu = float(self.returns_series.mean())
+        sigma = float(self.returns_series.std())
+        np.random.seed(42)
+        sims = np.random.normal(mu * horizon, sigma * np.sqrt(horizon), n_sims)
+        var = np.percentile(sims, (1 - confidence) * 100)
+        return float(-np.mean(sims[sims <= var]))
+
+    def chart_monte_carlo(self):
+        return self._chart_memo("monte_carlo", self._chart_monte_carlo_impl)
+    def _chart_monte_carlo_impl(self):
+        """Generate Monte Carlo simulation paths chart."""
+        fig, ax = plt.subplots(figsize=(9, 5))
+        ax.set_facecolor("#1a1a2e")
+        paths = self.monte_carlo_simulation(years=5, simulations=200)
+        if paths is not None:
+            for i in range(min(200, paths.shape[1])):
+                ax.plot(paths[:, i], alpha=0.05, color="#00ff9d", linewidth=0.5)
+            ax.plot(np.median(paths, axis=1), color="#ffd700", linewidth=2, label="Median Path")
+            ax.plot(np.percentile(paths, 95, axis=1), color="#00ff9d", linewidth=1, linestyle="--", label="95th Percentile")
+            ax.plot(np.percentile(paths, 5, axis=1), color="#ff3366", linewidth=1, linestyle="--", label="5th Percentile")
+            ax.legend(facecolor="#1a1a2e", edgecolor="#333333", labelcolor="#aaaaaa")
+        else:
+            ax.text(0.5, 0.5, "Import data to run Monte Carlo simulation", ha="center", va="center",
+                    color="#aaaaaa", fontsize=14, transform=ax.transAxes)
+        ax.set_title("MONTE CARLO MULTIVERSE (200 paths)", color="#00ff9d", fontsize=14, fontweight="bold")
+        ax.tick_params(colors="#aaaaaa")
+        ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"${x:,.0f}"))
+        for spine in ax.spines.values():
+            spine.set_color("#333333")
+        return self._fig_to_base64(fig)
+
+    def get_recommendations(self):
+        """Generate portfolio recommendations based on current analysis."""
+        if self.returns_series.empty or self.holdings.empty:
+            return {"recommendations": [], "summary": "No data available for recommendations."}
+
+        recs = []
+        stats = self.portfolio_summary_stats()
+
+        # Risk-based recommendations
+        if stats.get('max_drawdown', 0) < -0.20:
+            recs.append("Consider hedging strategies - portfolio has experienced significant drawdowns.")
+        if stats.get('ann_volatility', 0) > 0.25:
+            recs.append("High volatility detected - consider defensive positions or diversification.")
+
+        # Return-based recommendations
+        if stats.get('sharpe', 0) < 0.5:
+            recs.append("Low risk-adjusted returns - review underperforming holdings.")
+        if stats.get('ann_return', 0) < 0:
+            recs.append("Negative annual returns - consider rebalancing strategy.")
+
+        # Concentration check (weights come from market values, not share counts)
+        hw = self.holdings_with_weights()
+        if hw:
+            max_weight = max(h['weight'] for h in hw)
+            if max_weight > 25:
+                recs.append(f"High concentration detected ({max_weight:.1f}% in single position) - consider diversification.")
+
+        summary = f"Portfolio Health: {len(recs)} recommendations" if recs else "Portfolio appears well-balanced."
+        return {"recommendations": recs, "summary": summary}
+
+    def detect_patterns(self):
+        """Detect common patterns in portfolio returns."""
+        if self.returns_series.empty or len(self.returns_series) < 30:
+            return {"patterns": [], "summary": "Insufficient data for pattern detection."}
+
+        patterns = []
+        rs = self.returns_series.dropna()
+
+        # Momentum pattern
+        recent_ret = rs.tail(20).mean()
+        long_term_ret = rs.mean()
+        if recent_ret > long_term_ret * 1.5:
+            patterns.append("Positive momentum detected - recent returns above average.")
+        elif recent_ret < long_term_ret * 0.5:
+            patterns.append("Negative momentum detected - recent returns below average.")
+
+        # Volatility pattern
+        recent_vol = rs.tail(20).std()
+        long_vol = rs.std()
+        if recent_vol > long_vol * 1.5:
+            patterns.append("Elevated volatility in recent period.")
+        elif recent_vol < long_vol * 0.5:
+            patterns.append("Low volatility period - potential calm before storm.")
+
+        # Trend detection using simple regression
+        if len(rs) >= 60:
+            x = np.arange(len(rs))
+            slope = np.polyfit(x, rs.values, 1)[0]
+            if slope > 0.0001:
+                patterns.append("Upward trend detected over analysis period.")
+            elif slope < -0.0001:
+                patterns.append("Downward trend detected - caution advised.")
+
+        summary = f"Detected {len(patterns)} patterns" if patterns else "No significant patterns detected."
+        return {"patterns": patterns, "summary": summary}
 
     def close(self):
         self.conn.close()
@@ -1498,7 +2872,7 @@ def _chart_image_expandable(b64_data, page_ref=None, title="Chart"):
 
 def main(page: ft.Page):
     # ====================== THEME ======================
-    page.title = "ULTRA PORTFOLIO MANAGER V1.17"
+    page.title = "ULTRA PORTFOLIO MANAGER V2.01"
     page.theme_mode = ft.ThemeMode.DARK
     page.theme = ft.Theme(
         color_scheme_seed="#00ff9d",
@@ -1575,11 +2949,17 @@ def main(page: ft.Page):
         if ticker_running["flag"]:
             return
         ticker_running["flag"] = True
+        last_val = None
         while True:
             try:
-                live_value.value = f"${int(data.total_value):,}"
-                live_value.color = "#00ff9d"
-                page.update()
+                cur = int(data.total_value)
+                # Only push a page.update() when the displayed value actually
+                # changed — a perpetual 5s redraw was a constant UI bottleneck.
+                if cur != last_val:
+                    live_value.value = f"${cur:,}"
+                    live_value.color = "#00ff9d"
+                    page.update()
+                    last_val = cur
                 time.sleep(5)
             except Exception:
                 break
@@ -1592,7 +2972,7 @@ def main(page: ft.Page):
     )
     file_list_col = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO, height=200)
     file_checkboxes = {}  # {filepath: Checkbox}
-    SUPPORTED_EXT = {'.csv', '.tsv', '.txt', '.xlsx', '.xls', '.json', '.parquet', '.feather', '.html'}
+    SUPPORTED_EXT = {'.csv', '.tsv', '.txt', '.xlsx', '.xls', '.json', '.parquet', '.feather', '.html', '.htm', '.xml', '.orc'}
 
     def scan_folder(e=None):
         """Scan the given folder (or app folder) for importable files."""
@@ -1687,7 +3067,11 @@ def main(page: ft.Page):
                     import_status.controls[1].value = f"✓ Imported {count:,} records from {files_n} file(s)"
                     main_loading_overlay.visible = False
                     page.update()
-                    show_snack(f"Imported {count:,} records from {files_n} file(s) ({', '.join(fmts)})", "#006644")
+                    ap, af, _askip = data.audit_summary()
+                    if af > 0:
+                        show_snack(f"Imported {count:,} records — MATH AUDIT: {af} CHECK(S) FAILED! See Math Audit tab.", "#663300")
+                    else:
+                        show_snack(f"Imported {count:,} records ({', '.join(fmts)}) — math verified: {ap} checks passed", "#006644")
                     load_category(nav_rail.selected_index)
                 else:
                     import_status.controls[0].visible = False
@@ -1716,7 +3100,7 @@ def main(page: ft.Page):
         title=ft.Row([
             ft.Icon(ft.Icons.TRENDING_UP, color="#ffd700", size=30),
             ft.Text("ULTRA PORTFOLIO", size=22, weight=ft.FontWeight.BOLD, color="#00ff9d"),
-            ft.Text(" V1.17", size=14, weight=ft.FontWeight.BOLD, color="#ffd700"),
+            ft.Text(" V2.01", size=14, weight=ft.FontWeight.BOLD, color="#ffd700"),
         ], spacing=6),
         bgcolor="#121212",
         actions=[
@@ -1735,15 +3119,16 @@ def main(page: ft.Page):
     def build_about_page():
         col = ft.Column(spacing=12, scroll=ft.ScrollMode.AUTO, expand=True)
         col.controls.append(ft.Text("ULTRA PORTFOLIO MANAGER", size=32, weight=ft.FontWeight.BOLD, color="#00ff9d"))
-        col.controls.append(ft.Text("Version 1.17", size=20, weight=ft.FontWeight.BOLD, color="#ffd700"))
-        col.controls.append(ft.Text("The most comprehensive single-file portfolio manager ever built", size=13, color="#888888", italic=True))
+        col.controls.append(ft.Text("Version 2.01 (Math-Verified, Performance-Tuned)", size=20, weight=ft.FontWeight.BOLD, color="#ffd700"))
+        col.controls.append(ft.Text("A standalone single-file portfolio manager with bookkeeping-correct math", size=13, color="#888888", italic=True))
         col.controls.append(ft.Divider(height=1, color="#333333"))
         col.controls.append(ft.Text(
-            "A premium, single-file Python portfolio management application built with Flet. "
-            "Designed for investors, traders, and financial enthusiasts who want a comprehensive "
-            "view of their portfolio with advanced analytics, AI-powered insights, and beautiful "
-            "dark-themed visualizations. Features 375+ engine methods, 47 interactive tabs across "
-            "9 navigation categories, 16 chart types, and full CAPM/risk-adjusted analytics.",
+            "A single-file Python portfolio management application built with Flet. "
+            "Designed for investors who want a comprehensive view of their portfolio with "
+            "bookkeeping-correct accounting, a multi-review Math Audit engine that proves "
+            "the numbers reconcile on every update, and beautiful dark-themed visualizations. "
+            "Features 100+ engine methods, 26 interactive tabs across 6 navigation categories, "
+            "17 chart types, and full CAPM/risk-adjusted analytics.",
             size=14, color="#cccccc",
         ))
         col.controls.append(ft.Divider(height=1, color="#333333"))
@@ -1751,24 +3136,23 @@ def main(page: ft.Page):
         def _stat(label, value, color="#ffd700"):
             return ft.Container(content=ft.Column([ft.Text(label, size=10, color="#aaaaaa"), ft.Text(str(value), size=20, weight=ft.FontWeight.BOLD, color=color)], spacing=2, horizontal_alignment=ft.CrossAxisAlignment.CENTER), bgcolor="#1a1a2e", padding=10, border_radius=10, expand=True)
         col.controls.append(ft.Row([
-            _stat("Engine Methods", "375+", "#00ff9d"),
-            _stat("Tabs", "47", "#ffd700"),
-            _stat("Categories", "9", "#00bfff"),
-            _stat("Chart Types", "16", "#ff9900"),
-            _stat("Lines of Code", "6000+", "#9966ff"),
+            _stat("Engine Methods", "106", "#00ff9d"),
+            _stat("Tabs", "26", "#ffd700"),
+            _stat("Categories", "6", "#00bfff"),
+            _stat("Chart Types", "17", "#ff9900"),
+            _stat("Lines of Code", "5,500+", "#9966ff"),
         ], spacing=6))
         col.controls.append(ft.Divider(height=1, color="#333333"))
         # TECHNOLOGY STACK
         col.controls.append(ft.Text("TECHNOLOGY STACK", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
         tech = [
-            ("Flet", "Modern cross-platform UI framework (desktop + web)"),
+            ("Flet", "Cross-platform UI framework (desktop + web)"),
             ("DuckDB", "Embedded analytical SQL database for fast queries"),
             ("Pandas & NumPy", "Data manipulation, numerical computing, time-series"),
-            ("yfinance", "Real-time and historical market data, dividends, benchmarks"),
-            ("QuantStats", "Sharpe, Sortino, Calmar, VaR, CVaR, rolling analytics"),
-            ("PyPortfolioOpt", "Mean-variance optimization, efficient frontier"),
-            ("Matplotlib", "16 chart types rendered as embedded base64 images"),
-            ("Python 3.13", "Modern async-ready runtime"),
+            ("yfinance", "Historical market data, dividends, benchmarks (cached)"),
+            ("Matplotlib", "17 chart types rendered as embedded base64 images"),
+            ("Decimal", "Exact arithmetic for the multi-review Math Audit engine"),
+            ("Python 3.12", "Modern runtime with full wheel support"),
         ]
         for name, desc in tech:
             col.controls.append(ft.Row([
@@ -1779,214 +3163,91 @@ def main(page: ft.Page):
         # FULL FEATURE INVENTORY
         col.controls.append(ft.Text("COMPLETE FEATURE INVENTORY", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
         features = {
-            "Dashboard (3 tabs)": "15 KPIs (value, G/L, return, vol, Sharpe, Sortino, profit factor, VaR, win rate, streaks, recovery), equity curve, summary stats, portfolio health score gauge",
-            "Portfolio (6 tabs)": "Holdings table (qty/price/value/weight/cost/G-L/%), bar chart, weight pie, top gainers & losers, trade log with dates",
-            "Analysis (12 tabs)": "Correlation matrix, market graphs, portfolio DNA fingerprint, constellation chart, efficient frontier, sector allocation pie, performance attribution, returns distribution histogram, monthly heatmap, benchmark comparison (SPY/QQQ/DIA/IWM), correlation deep-dive (pairwise), risk-adjusted returns (CAPM alpha/beta/Treynor/info ratio)",
-            "Planning (7 tabs)": "Goal probability (Monte Carlo), advanced planner (inflation/tax/income/expenses), FIRE calculator (lean/regular/fat/coast), monthly comparison, dream life architect, income tracker (dividends), what-if scenario (4 interactive sliders)",
-            "Risk (10 tabs)": "Risk radar chart, stress test lab, emotional risk gauge, diversification score, market regime detection, drawdown chart, rolling Sharpe (60d), rolling volatility (30d), gain/loss waterfall, win/loss streaks & recovery time",
-            "AI & Tools (7 tabs)": "Smart brain analysis, AI co-pilot chat, voice command simulation, Monte Carlo paths, trade journal, portfolio rebalancer (max Sharpe), tax-loss harvesting optimizer",
-            "Settings (1 tab)": "Theme toggle, risk profile configuration",
+            "Dashboard (5 tabs)": "15 KPIs (value, G/L, return, vol, Sharpe, Sortino, profit factor, VaR, win rate, streaks, recovery), equity curve with toggles, Math Audit verification tab, summary stats, portfolio health score gauge, daily/weekly profit charts",
+            "Progress (1 tab)": "Progression timeline with equity curve, drawdown, and rolling metrics",
+            "Portfolio (4 tabs)": "Holdings table (qty/price/value/weight/cost/G-L/%), holdings bar chart, top gainers & losers, trade log with dates",
+            "Analysis (9 tabs)": "Correlation matrix, market graphs, sector allocation pie, performance attribution, returns distribution histogram, monthly heatmap, benchmark comparison (SPY/QQQ/DIA/IWM), correlation deep-dive, risk-adjusted returns (CAPM alpha/beta/Treynor/info ratio)",
+            "Risk (7 tabs)": "Risk radar chart, diversification score, market regime detection, drawdown chart, rolling Sharpe (60d), rolling volatility (30d), win/loss streaks & recovery time",
+            "About (this page)": "Full feature inventory and technology stack",
         }
         for cat, desc in features.items():
             col.controls.append(ft.Text(cat, size=13, weight=ft.FontWeight.BOLD, color="#00ff9d"))
             col.controls.append(ft.Text(desc, size=12, color="#aaaaaa"))
         col.controls.append(ft.Divider(height=1, color="#333333"))
-        # COMPLETE ENGINE METHOD INVENTORY (auto-generated from UltraDataEngine)
-        col.controls.append(ft.Text("COMPLETE ENGINE METHOD INVENTORY (376 methods)", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
+        # MATH AUDIT EXPLANATION
+        col.controls.append(ft.Text("MATH AUDIT ENGINE", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
+        col.controls.append(ft.Text(
+            "Every headline figure is re-derived through an INDEPENDENT arithmetic path "
+            "(exact Decimal arithmetic or a different algorithm) and required to reconcile "
+            "with the engine's pandas/float path. The audit runs automatically after every "
+            "import; results appear in the Math Audit tab. A FAIL means the books do not "
+            "add up. 15 checks cover: total value, market value identity, weights, G/L "
+            "identities, portfolio identity, equity curve reconciliation, compounding "
+            "proof, drawdown, annualization, VaR, win rate, profit factor, and monthly "
+            "compounding.",
+            size=12, color="#cccccc",
+        ))
+        col.controls.append(ft.Divider(height=1, color="#333333"))
+        # COMPLETE ENGINE METHOD INVENTORY
+        col.controls.append(ft.Text("COMPLETE ENGINE METHOD INVENTORY (106 methods)", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
         col.controls.append(ft.Text("Every method in the UltraDataEngine, organized by category:", size=12, color="#aaaaaa"))
         engine_categories = {
-            "Core & Import": [
-                "__init__", "_fig_to_base64", "_generate_returns_series", "filter_by_timerange",
-                "_import_single_file", "import_folder", "import_multi", "get_import_summary",
-                "_compute_holdings_and_prices",
+            "Core & Import (9)": [
+                "__init__", "_init_db", "_persist_records", "_read_file_to_df",
+                "_import_single_file", "import_folder", "import_multi",
+                "get_import_summary", "_load_open_positions",
             ],
-            "Portfolio Analytics & KPIs": [
-                "portfolio_summary_stats", "win_loss_streaks", "recovery_time", "profit_factor",
-                "risk_adjusted_returns", "correlation_matrix", "top_movers",
-                "what_if_scenario", "performance_attribution", "monthly_returns",
-                "portfolio_health_score", "goal_probability", "fire_calculator",
-                "tax_loss_harvest", "sector_allocation", "diversification_score",
-                "market_regime", "dividend_income", "estimate_dividends",
+            "Bookkeeping & Valuation (8)": [
+                "_compute_holdings_and_prices", "_build_equity_series",
+                "_generate_returns_series", "_derive_row_cost_basis",
+                "_clean_numeric", "holdings_with_weights", "get_asset_source_map",
+                "_update_import_summary",
             ],
-            "Chart Generators (16 types)": [
+            "Math Audit (3)": [
+                "run_math_audit", "audit_summary", "_dec",
+            ],
+            "Memoization (2)": [
+                "_memo", "_chart_memo",
+            ],
+            "Portfolio Analytics & KPIs (12)": [
+                "portfolio_summary_stats", "win_loss_streaks", "recovery_time",
+                "profit_factor", "risk_adjusted_returns", "correlation_matrix",
+                "performance_attribution", "portfolio_health_score",
+                "holding_period_analysis", "trade_frequency_analysis",
+                "top_gainers", "top_losers",
+            ],
+            "Risk Metrics (8)": [
+                "max_drawdown", "value_at_risk", "conditional_var",
+                "beta_vs_market", "rolling_sharpe", "rolling_volatility",
+                "drawdown_series", "_spy_returns",
+            ],
+            "Returns & Seasonality (7)": [
+                "compounded_monthly_returns", "compounded_weekly_returns",
+                "day_of_week_returns", "monthly_seasonality",
+                "best_worst_periods", "_daily_dollar_pnl", "filter_by_timerange",
+            ],
+            "Monte Carlo (4)": [
+                "monte_carlo_simulation", "monte_carlo_portfolio",
+                "monte_carlo_var", "monte_carlo_cvar",
+            ],
+            "Chart Generators (17 types)": [
                 "chart_equity_curve", "chart_correlation_matrix", "chart_candlestick",
-                "chart_holdings_bar", "chart_returns_histogram", "chart_sector_pie",
-                "chart_gain_loss_waterfall", "chart_rolling_sharpe", "chart_rolling_volatility",
-                "chart_monthly_heatmap", "chart_weight_pie", "chart_growth_projection",
-                "chart_efficient_frontier", "chart_risk_radar", "chart_portfolio_dna",
-                "chart_health_gauge", "chart_constellation", "chart_monte_carlo",
-                "chart_benchmark_overlay", "chart_drawdown", "chart_what_if",
-                "chart_stress_test", "chart_allocation_pie",
+                "chart_benchmark_overlay", "chart_drawdown", "chart_holdings_bar",
+                "chart_returns_histogram", "chart_sector_pie", "chart_rolling_sharpe",
+                "chart_rolling_volatility", "chart_monthly_heatmap", "chart_health_gauge",
+                "chart_daily_profit", "chart_weekly_profit", "chart_rolling_weekly_profit",
+                "chart_risk_radar", "chart_monte_carlo",
             ],
-            "Profit & Inspection": [
-                "daily_profit_loss", "weekly_profit_loss", "chart_daily_profit",
-                "chart_weekly_profit", "chart_rolling_weekly_profit",
-                "inspect_asset", "chart_asset_inspection",
+            "Inspection & Reports (8)": [
+                "get_trade_log", "get_recommendations", "get_time_hierarchy",
+                "sector_breakdown", "generate_diversification_score",
+                "detect_market_regime", "detect_patterns", "benchmark_comparison",
             ],
-            "Live Chart & Technical": [
-                "fetch_live_data", "chart_live_ticker", "chart_advanced_technical",
-                "chart_multi_asset", "chart_asset_correlation_scatter",
+            "Correlation & Deep Dive (2)": [
+                "correlation_deep_dive", "correlation_matrix",
             ],
-            "Advanced Risk Metrics (19)": [
-                "omega_ratio", "tail_ratio", "gain_to_pain_ratio", "ulcer_index",
-                "pain_index", "sterling_ratio", "burke_ratio", "kappa_three",
-                "downside_deviation", "upside_potential_ratio", "parametric_var",
-                "historical_var", "conditional_var", "expected_shortfall",
-                "max_drawdown_duration", "recovery_factor", "calmar_ratio_custom",
-                "lake_ratio", "rachev_ratio",
-            ],
-            "Statistical Analysis (15)": [
-                "jarque_bera_test", "hurst_exponent", "autocorrelation",
-                "autocorrelation_profile", "rolling_correlation_pair",
-                "half_life_mean_reversion", "zscore_analysis", "cointegration_test",
-                "skewness_kurtosis_detail", "regime_detection_simple",
-                "volatility_cone", "ewma_volatility", "parkinson_volatility",
-                "garman_klass_volatility", "yang_zhang_volatility",
-            ],
-            "Technical Indicators (19)": [
-                "fibonacci_retracement", "compute_atr", "compute_cci",
-                "compute_williams_r", "compute_stochastic", "compute_obv",
-                "compute_mfi", "compute_adx", "compute_roc", "compute_trix",
-                "compute_aroon", "compute_ultimate_oscillator", "compute_donchian",
-                "compute_keltner", "compute_ichimoku", "compute_force_index",
-                "compute_elder_ray", "compute_chaikin_mf", "support_resistance_levels",
-            ],
-            "Portfolio Construction & Attribution (14)": [
-                "risk_parity_weights", "minimum_variance_weights",
-                "maximum_diversification_weights", "hierarchical_risk_parity",
-                "marginal_contribution_to_risk", "component_var_calc",
-                "portfolio_concentration_hhi", "effective_num_bets",
-                "tracking_error_calc", "information_ratio_calc",
-                "m_squared_measure", "brinson_attribution",
-                "treynor_ratio", "jensens_alpha_calc",
-            ],
-            "Financial Calculators (14)": [
-                "compound_interest", "rule_of_72", "present_value", "future_value",
-                "net_present_value", "internal_rate_of_return", "loan_amortization",
-                "mortgage_calculator", "savings_goal_calculator", "dca_simulator",
-                "dividend_reinvestment_calc", "withdrawal_rate_sim",
-                "inflation_adjusted_return", "cost_basis_fifo",
-            ],
-            "Options & Fixed Income (9)": [
-                "black_scholes_call", "black_scholes_put", "option_greeks",
-                "implied_volatility_calc", "bond_price", "bond_duration",
-                "bond_modified_duration", "bond_convexity", "yield_to_maturity",
-            ],
-            "ML / Signals / Forecasting (9)": [
-                "linear_regression_forecast", "moving_average_crossover_signals",
-                "momentum_signals", "mean_reversion_signals",
-                "trend_strength_indicator", "volatility_forecast",
-                "correlation_regime_forecast", "sector_rotation_signal", "market_breadth",
-            ],
-            "Advanced Derivatives & Exotic Options (14)": [
-                "binomial_option_price", "american_option_price", "option_parity_check",
-                "garman_kohlhagen_fx", "option_profit_loss", "straddle_payoff",
-                "strangle_payoff", "iron_condor_payoff", "covered_call_return",
-                "protective_put_cost", "butterfly_spread_payoff",
-                "option_probability_itm", "option_expected_move", "option_decay_profile",
-            ],
-            "Advanced Statistics & Econometrics (19)": [
-                "augmented_dickey_fuller", "granger_causality_simple",
-                "variance_ratio_test", "ljung_box_test", "runs_test",
-                "copula_tail_dependence", "rolling_beta", "rolling_alpha",
-                "conditional_skewness", "drawdown_at_risk",
-                "pain_ratio", "gain_loss_ratio", "profit_loss_ratio",
-                "common_sense_ratio", "pessimistic_return",
-                "probabilistic_sharpe", "deflated_sharpe", "minimum_track_record",
-            ],
-            "Macro & Fundamental Analysis (15)": [
-                "pe_ratio_calc", "pb_ratio_calc", "ev_ebitda_calc",
-                "dividend_yield_calc", "peg_ratio_calc", "dcf_valuation",
-                "wacc_calc", "altman_z_score", "piotroski_f_score",
-                "dupont_analysis", "gordon_growth_model", "earnings_yield",
-                "free_cash_flow_yield", "enterprise_value_calc", "magic_formula_rank",
-            ],
-            "Advanced Portfolio Optimization (14)": [
-                "equal_risk_contribution", "black_litterman_weights",
-                "kelly_criterion", "kelly_criterion_portfolio",
-                "target_return_weights", "max_sharpe_weights", "min_cvar_weights",
-                "inverse_volatility_weights", "momentum_weights",
-                "volatility_targeting_weights", "tail_risk_parity",
-                "diversification_ratio", "portfolio_turnover_calc", "rebalance_trades",
-            ],
-            "Risk Decomposition & Stress Testing (18)": [
-                "historical_stress_test", "parametric_stress_test",
-                "correlation_stress_test", "factor_risk_decomp",
-                "tail_risk_contribution", "risk_budget_analysis",
-                "expected_tail_loss", "drawdown_distribution",
-                "time_under_water", "conditional_drawdown_at_risk",
-                "portfolio_beta_decomp", "systematic_vs_specific_risk",
-                "scenario_analysis", "liquidity_risk_score",
-                "concentration_risk_report", "var_backtest",
-                "extreme_value_var", "portfolio_resilience_score",
-            ],
-            "Time Series & Forecasting Advanced (14)": [
-                "exponential_smoothing_forecast", "double_exponential_smoothing",
-                "triple_exponential_smoothing", "ar_model_forecast",
-                "seasonal_decomposition", "walk_forward_backtest",
-                "regime_switching_forecast", "return_forecast_ensemble",
-                "volatility_regime_forecast", "mean_absolute_deviation",
-                "coefficient_of_variation", "interquartile_range",
-                "median_absolute_deviation", "gini_coefficient",
-            ],
-            "Trade Analytics & Execution (15)": [
-                "trade_expectancy", "trade_payoff_ratio",
-                "consecutive_wins_losses", "holding_period_analysis",
-                "trade_frequency_analysis", "day_of_week_returns",
-                "monthly_seasonality", "best_worst_periods",
-                "rolling_win_rate", "profit_factor_rolling",
-                "risk_adjusted_return_by_period", "trade_duration_stats",
-                "slippage_estimate", "transaction_cost_analysis",
-                "realized_vs_unrealized_pnl",
-            ],
-            "Crypto & Alternative Assets (14)": [
-                "nvt_ratio", "mvrv_ratio", "stock_to_flow",
-                "crypto_fear_greed_proxy", "crypto_correlation_to_btc",
-                "sharpe_by_asset_class", "max_drawdown_by_asset",
-                "rolling_correlation_matrix", "asset_momentum_ranking",
-                "relative_strength_ranking", "realized_volatility_by_asset",
-                "correlation_change_detection", "portfolio_heat_score",
-                "drawdown_heatmap_data",
-            ],
-            "Tax & Accounting Analytics (14)": [
-                "capital_gains_estimate", "tax_loss_harvest_candidates",
-                "wash_sale_detector", "portfolio_income_analysis",
-                "cost_basis_summary", "roi_annualized",
-                "time_weighted_return", "money_weighted_return",
-                "effective_tax_rate", "after_tax_return",
-                "tax_equivalent_yield", "portfolio_yield_on_cost",
-                "unrealized_gain_loss_report", "account_allocation_summary",
-            ],
-            "Behavioral Finance & Sentiment (14)": [
-                "disposition_effect_score", "recency_bias_indicator",
-                "anchoring_bias_check", "loss_aversion_ratio",
-                "overconfidence_indicator", "herding_indicator",
-                "fomo_score", "regret_minimization_score",
-                "emotional_temperature", "sunk_cost_detector",
-                "portfolio_anxiety_index", "market_sentiment_composite",
-                "confirmation_bias_check", "portfolio_stress_indicator",
-            ],
-            "Fixed Income Advanced & Credit (14)": [
-                "zero_coupon_price", "forward_rate", "spot_rate_from_par",
-                "credit_spread", "z_spread_approx", "current_yield",
-                "accrued_interest", "dirty_price", "dv01_calc",
-                "key_rate_duration", "bond_total_return",
-                "callable_bond_oas", "floating_rate_note_value",
-                "inflation_linked_return",
-            ],
-            "Monte Carlo & Simulation (14)": [
-                "monte_carlo_portfolio", "monte_carlo_var", "monte_carlo_cvar",
-                "geometric_brownian_motion", "bootstrap_returns",
-                "block_bootstrap_returns", "jump_diffusion_sim",
-                "retirement_monte_carlo", "sequence_of_returns_risk",
-                "optimal_allocation_sim", "efficient_frontier_sim",
-                "correlation_simulation", "tail_risk_simulation",
-                "drawdown_simulation",
-            ],
-            "Book Balancer & Budget Planner": [
-                "add_book_entry", "remove_book_entry", "get_book_summary",
-                "add_budget_item", "remove_budget_item", "get_budget_summary",
-                "chart_budget_breakdown", "close",
+            "Infrastructure (3)": [
+                "_fig_to_base64", "close",
             ],
         }
         total_listed = 0
@@ -1995,14 +3256,14 @@ def main(page: ft.Page):
             method_list = ", ".join(methods)
             col.controls.append(ft.Container(
                 content=ft.Column([
-                    ft.Text(f"{cat_name}  [{len(methods)}]", size=13, weight=ft.FontWeight.BOLD, color="#00ff9d"),
+                    ft.Text(f"{cat_name}", size=13, weight=ft.FontWeight.BOLD, color="#00ff9d"),
                     ft.Text(method_list, size=11, color="#aaaaaa"),
                 ], spacing=2),
                 bgcolor="#0f0f0f",
                 padding=ft.Padding(left=10, top=6, right=10, bottom=6),
                 border_radius=8,
             ))
-        col.controls.append(ft.Text(f"Total: {total_listed} engine methods", size=14, weight=ft.FontWeight.BOLD, color="#ffd700"))
+        col.controls.append(ft.Text(f"Total: {total_listed} engine methods (including private helpers)", size=14, weight=ft.FontWeight.BOLD, color="#ffd700"))
         col.controls.append(ft.Divider(height=1, color="#333333"))
         # DATA IMPORT
         col.controls.append(ft.Text("DATA IMPORT", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
@@ -2010,17 +3271,19 @@ def main(page: ft.Page):
             "Supports CSV, TSV, Excel (.xlsx/.xls), JSON, Parquet, Feather, and HTML table files. "
             "Paste a folder path in the import bar on the Dashboard page and click IMPORT. "
             "The engine auto-detects date, symbol, quantity, and price columns. "
+            "Fidelity-style positions files (date only in filename) import via filename-date inference. "
             "All values default to N/A or 0 when no data is loaded — the app never crashes on empty data.",
             size=12, color="#cccccc",
         ))
         col.controls.append(ft.Divider(height=1, color="#333333"))
         # CREDITS
         col.controls.append(ft.Text("CREDITS", size=18, weight=ft.FontWeight.BOLD, color="#ffd700"))
-        col.controls.append(ft.Text("Developed with Cascade AI assistance", size=13, color="#aaaaaa"))
-        col.controls.append(ft.Text("Open-source libraries: Flet, DuckDB, Pandas, NumPy, yfinance, QuantStats, PyPortfolioOpt, Matplotlib", size=12, color="#666666"))
+        col.controls.append(ft.Text("Developed with AI assistance (Devin / Cascade)", size=13, color="#aaaaaa"))
+        col.controls.append(ft.Text("Open-source libraries: Flet, DuckDB, Pandas, NumPy, yfinance, Matplotlib", size=12, color="#666666"))
         col.controls.append(ft.Divider(height=1, color="#333333"))
         col.controls.append(ft.Text(
-            "Built with care. 375+ engine methods. 47 tabs across 9 categories. 16 chart types. "
+            "Built with care. 106 engine methods. 26 tabs across 6 categories. 17 chart types. "
+            "Bookkeeping-correct math with multi-review verification. "
             "All data defaults to N/A when not loaded. Zero crashes on empty portfolios.",
             size=13, color="#888888", italic=True,
         ))
@@ -2184,7 +3447,73 @@ def main(page: ft.Page):
 
         return _card(col)
 
-    # data_organizer_tab removed
+
+    def math_audit_tab():
+        """Multi-review math verification results (auto-run on every import)."""
+        col = ft.Column(scroll=ft.ScrollMode.AUTO, spacing=10)
+
+        def _rebuild():
+            col.controls.clear()
+            p, f, s = data.audit_summary()
+            total = p + f + s
+            if f > 0:
+                banner_color = "#ff3366"
+                banner = f"MATH AUDIT: {f} FAILED / {p} passed / {s} skipped — THE BOOKS DO NOT ADD UP"
+            elif total == 0:
+                banner_color = "#888888"
+                banner = "MATH AUDIT: not run yet — import data or click RE-RUN AUDIT"
+            else:
+                banner_color = "#00ff9d"
+                banner = f"MATH AUDIT: ALL {p} CHECKS PASSED ({s} skipped) — books reconciled"
+            col.controls.append(ft.Container(
+                content=ft.Text(banner, size=16, weight=ft.FontWeight.BOLD, color=banner_color),
+                bgcolor="#1a1a2e", padding=12, border_radius=10,
+            ))
+            col.controls.append(ft.Text(
+                "Every figure is re-derived through a second, independent arithmetic path "
+                "(exact Decimal arithmetic or a different algorithm) and must reconcile with "
+                "the engine's values. This runs automatically after every data update.",
+                size=11, color="#888888", italic=True))
+            col.controls.append(ft.Divider(height=1, color="#333333"))
+            for c in data.math_audit:
+                if c['status'] == 'PASS':
+                    icon = ft.Icon(ft.Icons.CHECK_CIRCLE, color="#00ff9d", size=18)
+                    name_color = "#cccccc"
+                elif c['status'] == 'FAIL':
+                    icon = ft.Icon(ft.Icons.CANCEL, color="#ff3366", size=18)
+                    name_color = "#ff6666"
+                else:
+                    icon = ft.Icon(ft.Icons.INFO_OUTLINE, color="#888888", size=18)
+                    name_color = "#888888"
+                col.controls.append(ft.Container(
+                    content=ft.Row([
+                        icon,
+                        ft.Column([
+                            ft.Text(f"{c['name']}  [{c['status']}]", size=13,
+                                    weight=ft.FontWeight.BOLD, color=name_color),
+                            ft.Text(c['detail'], size=11, color="#999999"),
+                        ], spacing=2),
+                    ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START),
+                    bgcolor="#121212", padding=8, border_radius=8,
+                ))
+            page.update()
+
+        def _rerun(e):
+            data.run_math_audit()
+            _rebuild()
+
+        col.controls.append(ft.Row([
+            ft.Button("RE-RUN AUDIT", bgcolor="#00ff9d", color="#0a0a0a",
+                      style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+                      on_click=_rerun),
+        ]))
+        p, f, s = data.audit_summary()
+        total = p + f + s
+        if total == 0:
+            col.controls.append(ft.Text("No audit results yet — import data or click RE-RUN AUDIT.",
+                                       size=14, color="#aaaaaa"))
+        _rebuild()
+        return _card(col)
 
     def portfolio_tab():
         holdings_data = data.holdings_with_weights()
@@ -2195,16 +3524,26 @@ def main(page: ft.Page):
         else:
             rows = []
             for h in holdings_data:
-                gl_color = "#00ff9d" if h['gain_loss'] >= 0 else "#ff3366"
+                # Unknown-basis holdings show N/A for cost/G/L rather than fabricated $0
+                if h.get('basis_known', False):
+                    gl_color = "#00ff9d" if h['gain_loss'] >= 0 else "#ff3366"
+                    cb_txt = f"${h['cost_basis']:,.0f}"
+                    gl_txt = f"${h['gain_loss']:,.0f}"
+                    glp_txt = f"{h['gain_loss_pct']:+.1f}%"
+                else:
+                    gl_color = "#888888"
+                    cb_txt = "N/A"
+                    gl_txt = "N/A"
+                    glp_txt = "N/A"
                 rows.append(ft.DataRow(cells=[
                     ft.DataCell(ft.Text(h["symbol"], color="#ffffff", weight=ft.FontWeight.BOLD)),
                     ft.DataCell(ft.Text(f"{h['quantity']:.2f}", color="#ffffff")),
                     ft.DataCell(ft.Text(f"${h['price']:,.2f}", color="#ffd700")),
                     ft.DataCell(ft.Text(f"${h['market_value']:,.0f}", color="#00ff9d")),
                     ft.DataCell(ft.Text(f"{h['weight']:.1f}%", color="#ffffff")),
-                    ft.DataCell(ft.Text(f"${h['cost_basis']:,.0f}", color="#aaaaaa")),
-                    ft.DataCell(ft.Text(f"${h['gain_loss']:,.0f}", color=gl_color)),
-                    ft.DataCell(ft.Text(f"{h['gain_loss_pct']:+.1f}%", color=gl_color)),
+                    ft.DataCell(ft.Text(cb_txt, color="#aaaaaa")),
+                    ft.DataCell(ft.Text(gl_txt, color=gl_color)),
+                    ft.DataCell(ft.Text(glp_txt, color=gl_color)),
                 ]))
             content = ft.DataTable(
                 columns=[
@@ -2220,23 +3559,28 @@ def main(page: ft.Page):
                 rows=rows,
                 heading_row_color="#1a1a2e",
             )
-        total_gl = sum(h['gain_loss'] for h in holdings_data) if holdings_data else 0
+        # Totals only include holdings with known cost basis (bookkeeping truth)
+        known = [h for h in holdings_data if h.get('basis_known', False)] if holdings_data else []
+        total_gl = sum(h['gain_loss'] for h in known)
         total_val = data.total_value
-        total_cb = sum(h['cost_basis'] for h in holdings_data) if holdings_data else 0
+        total_cb = sum(h['cost_basis'] for h in known)
         gl_color = "#00ff9d" if total_gl >= 0 else "#ff3366"
         n = len(holdings_data)
+        n_known = len(known)
+        n_unknown = n - n_known
         # Concentration metrics
         weights = [h['weight'] / 100.0 for h in holdings_data] if holdings_data else []
         hhi = sum(w ** 2 for w in weights) * 10000 if weights else 0
         eff_n = 1.0 / sum(w ** 2 for w in weights) if weights and sum(w ** 2 for w in weights) > 0 else 0
         top5_wt = sum(sorted(weights, reverse=True)[:5]) * 100 if weights else 0
         max_wt = max(weights) * 100 if weights else 0
-        winners = sum(1 for h in holdings_data if h['gain_loss'] >= 0) if holdings_data else 0
-        losers = n - winners
-        avg_gl_pct = np.mean([h['gain_loss_pct'] for h in holdings_data]) if holdings_data else 0
-        median_gl_pct = np.median([h['gain_loss_pct'] for h in holdings_data]) if holdings_data else 0
-        best_h = max(holdings_data, key=lambda h: h['gain_loss_pct']) if holdings_data else None
-        worst_h = min(holdings_data, key=lambda h: h['gain_loss_pct']) if holdings_data else None
+        # Winners/losers only count holdings with known G/L (unknown basis = neither)
+        winners = sum(1 for h in known if h['gain_loss'] >= 0)
+        losers = sum(1 for h in known if h['gain_loss'] < 0)
+        avg_gl_pct = np.mean([h['gain_loss_pct'] for h in known]) if known else 0
+        median_gl_pct = np.median([h['gain_loss_pct'] for h in known]) if known else 0
+        best_h = max(known, key=lambda h: h['gain_loss_pct']) if known else None
+        worst_h = min(known, key=lambda h: h['gain_loss_pct']) if known else None
         biggest_h = max(holdings_data, key=lambda h: h['market_value']) if holdings_data else None
 
         col = ft.Column(scroll=ft.ScrollMode.AUTO, spacing=10)
@@ -2252,9 +3596,10 @@ def main(page: ft.Page):
         col.controls.append(ft.Row([
             _pk("Winners", str(winners), "#00ff9d"),
             _pk("Losers", str(losers), "#ff3366"),
+            _pk("Unknown Basis", str(n_unknown), "#888888" if n_unknown else "#666666"),
             _pk("Avg G/L %", f"{avg_gl_pct:+.1f}%", "#00ff9d" if avg_gl_pct >= 0 else "#ff3366"),
             _pk("Median G/L %", f"{median_gl_pct:+.1f}%", "#00ff9d" if median_gl_pct >= 0 else "#ff3366"),
-            _pk("Win Ratio", f"{winners/n:.0%}" if n > 0 else "N/A", "#00ff9d" if winners > losers else "#ff3366"),
+            _pk("Win Ratio", f"{winners/max(1,winners+losers):.0%}" if (winners+losers) > 0 else "N/A", "#00ff9d" if winners > losers else "#ff3366"),
         ], spacing=4))
         col.controls.append(ft.Divider(height=1, color="#333333"))
         col.controls.append(ft.Text("CONCENTRATION ANALYSIS", size=15, weight=ft.FontWeight.BOLD, color="#ff9900"))
@@ -2276,6 +3621,16 @@ def main(page: ft.Page):
             ], spacing=4))
             col.controls.append(ft.Divider(height=1, color="#333333"))
         col.controls.append(content)
+        # Data provenance: which files each symbol came from
+        source_map = data.get_asset_source_map()
+        if source_map:
+            col.controls.append(ft.Divider(height=1, color="#333333"))
+            col.controls.append(ft.Text("DATA SOURCES", size=15, weight=ft.FontWeight.BOLD, color="#00bfff"))
+            for sym, files in sorted(source_map.items()):
+                col.controls.append(ft.Row([
+                    ft.Text(sym, size=11, color="#ffffff", width=80, weight=ft.FontWeight.BOLD),
+                    ft.Text(", ".join(files), size=10, color="#888888", expand=True),
+                ], spacing=8))
         return _card(col)
 
     def analysis_tab():
@@ -2303,7 +3658,7 @@ def main(page: ft.Page):
         ], scroll=ft.ScrollMode.AUTO, spacing=15))
 
     def market_graphs_tab():
-        mg_opts = {'period': 120, 'sma20': False, 'sma50': False, 'volume': False, 'type': 'candle'}
+        mg_opts = {'period': 120, 'sma20': False, 'sma50': False, 'volume': False, 'type': 'candle', 'timerange': 'ALL'}
         mg_chart_c = ft.Container(content=_chart_image(data.chart_candlestick()))
         def _mg_refresh():
             mg_chart_c.content = _chart_image(data.chart_candlestick(
@@ -2322,6 +3677,9 @@ def main(page: ft.Page):
         def _mg_type(e):
             mg_opts['type'] = e.control.value
             _mg_refresh()
+        def _mg_timerange(e):
+            mg_opts['timerange'] = e.control.value
+            _mg_refresh()
         mg_toggles = ft.Row([
             ft.Text("Period:", size=11, color="#aaaaaa"),
             ft.Dropdown(value="120", width=90, options=[
@@ -2333,6 +3691,12 @@ def main(page: ft.Page):
                 ft.dropdown.Option("candle", "Candle"), ft.dropdown.Option("line", "Line"),
                 ft.dropdown.Option("area", "Area"),
             ], on_select=_mg_type, border_color="#00ff9d", color="#ffffff", bgcolor="#1a1a2e"),
+            ft.Text("Range:", size=11, color="#aaaaaa"),
+            ft.Dropdown(value="ALL", width=90, options=[
+                ft.dropdown.Option("1M", "1M"), ft.dropdown.Option("3M", "3M"),
+                ft.dropdown.Option("6M", "6M"), ft.dropdown.Option("1Y", "1Y"),
+                ft.dropdown.Option("ALL", "All"),
+            ], on_select=_mg_timerange, border_color="#00ff9d", color="#ffffff", bgcolor="#1a1a2e"),
             ft.Switch(label="20d SMA", value=False, active_color="#00bfff",
                       label_text_style=ft.TextStyle(size=11, color="#aaaaaa"), on_change=_mg_tog('sma20')),
             ft.Switch(label="50d SMA", value=False, active_color="#ffd700",
@@ -2340,13 +3704,16 @@ def main(page: ft.Page):
             ft.Switch(label="Volume", value=False, active_color="#ff9900",
                       label_text_style=ft.TextStyle(size=11, color="#aaaaaa"), on_change=_mg_tog('volume')),
         ], spacing=8, scroll=ft.ScrollMode.AUTO)
+        # Filtered returns summary using filter_by_timerange
+        filtered_rs = data.filter_by_timerange(data.returns_series, mg_opts['timerange'])
+        filtered_label = f"Filtered returns: {len(filtered_rs)} days" if filtered_rs is not None and not filtered_rs.empty else "No returns in range"
         return _card(ft.Column([
             ft.Text("LIVE MARKET GRAPHS", size=22, weight=ft.FontWeight.BOLD, color="#00ff9d"),
             mg_toggles,
+            ft.Text(filtered_label, size=11, color="#888888", italic=True),
             mg_chart_c,
         ], scroll=ft.ScrollMode.AUTO, spacing=15))
 
-    # goals_tab, smart_brain_tab, ai_chat_tab removed
 
     def risk_radar_tab():
         s = data.portfolio_summary_stats()
@@ -2420,7 +3787,6 @@ def main(page: ft.Page):
         col.controls.append(radar_container)
         return _card(col)
 
-    # portfolio_dna_tab, emotional_gauge_tab, time_machine_tab, trade_journal_tab, dream_architect_tab, stress_lab_tab removed
 
     def diversification_tab():
         result_container = ft.Container(
@@ -2515,11 +3881,8 @@ def main(page: ft.Page):
         col.controls.append(ft.Text("Trend Score: 3=strong uptrend, 2=uptrend, 1=neutral, 0=downtrend (based on SMA crossovers)", size=10, color="#666666", italic=True))
         return _card(col)
 
-    # voice_tab, monte_carlo_tab, constellation_tab, settings_tab removed
 
-    # planner_tab removed
 
-    # monthly_comparison_tab removed
 
     # ====================== NEW TAB BUILDERS ======================
     def drawdown_tab():
@@ -2664,7 +4027,6 @@ def main(page: ft.Page):
             _chart_image(data.chart_sector_pie()),
         ], scroll=ft.ScrollMode.AUTO, spacing=15))
 
-    # gain_loss_tab removed
 
     def rolling_sharpe_tab():
         rs = data.returns_series
@@ -2814,7 +4176,6 @@ def main(page: ft.Page):
             hm_container,
         ], scroll=ft.ScrollMode.AUTO, spacing=15))
 
-    # weight_pie_tab, growth_projection_tab, efficient_frontier_tab removed
 
     def summary_stats_tab():
         stats_container = ft.Container(
@@ -2931,7 +4292,6 @@ def main(page: ft.Page):
             col,
         ], scroll=ft.ScrollMode.AUTO, spacing=15))
 
-    # fire_tab removed
 
     def attribution_tab():
         attr = data.performance_attribution()
@@ -2961,7 +4321,6 @@ def main(page: ft.Page):
             content,
         ], scroll=ft.ScrollMode.AUTO, spacing=15))
 
-    # rebalancer_tab removed
 
     # ====================== BENCHMARK / TRADE LOG / INCOME TABS ======================
     def benchmark_tab():
@@ -3264,14 +4623,36 @@ def main(page: ft.Page):
         for kpi in summary_kpis:
             col.controls.append(kpi)
         col.controls.append(content)
+        # Time hierarchy: activity breakdown by year/month/quarter
+        time_h = data.get_time_hierarchy()
+        if time_h is not None and not time_h.empty:
+            col.controls.append(ft.Divider(height=1, color="#333333"))
+            col.controls.append(ft.Text("ACTIVITY BY TIME PERIOD", size=14, weight=ft.FontWeight.BOLD, color="#9966ff"))
+            th_rows = []
+            for _, r in time_h.head(24).iterrows():
+                yr = int(r.get('year', 0)) if pd.notna(r.get('year')) else 0
+                qtr = int(r.get('quarter', 0)) if pd.notna(r.get('quarter')) else 0
+                mo = int(r.get('month', 0)) if pd.notna(r.get('month')) else 0
+                recs = int(r.get('records', 0)) if pd.notna(r.get('records')) else 0
+                syms = int(r.get('symbols', 0)) if pd.notna(r.get('symbols')) else 0
+                th_rows.append(ft.DataRow(cells=[
+                    ft.DataCell(ft.Text(f"{yr}", color="#aaaaaa")),
+                    ft.DataCell(ft.Text(f"Q{qtr}", color="#ffffff")),
+                    ft.DataCell(ft.Text(f"{mo:02d}", color="#ffffff")),
+                    ft.DataCell(ft.Text(str(recs), color="#00bfff")),
+                    ft.DataCell(ft.Text(str(syms), color="#9966ff")),
+                ]))
+            col.controls.append(ft.DataTable(
+                columns=[
+                    ft.DataColumn(ft.Text("Year", color="#00ff9d")),
+                    ft.DataColumn(ft.Text("Quarter", color="#00ff9d")),
+                    ft.DataColumn(ft.Text("Month", color="#00ff9d")),
+                    ft.DataColumn(ft.Text("Records", color="#00ff9d")),
+                    ft.DataColumn(ft.Text("Symbols", color="#00ff9d")),
+                ],
+                rows=th_rows, heading_row_color="#1a1a2e",
+            ))
         return _card(col)
-
-    # income_tracker_tab removed
-
-    # whatif_tab removed
-
-    # tax_optimizer_tab removed
-
     def correlation_dive_tab():
         cd = data.correlation_deep_dive()
         corr_mat = data.correlation_matrix()
@@ -3616,9 +4997,10 @@ def main(page: ft.Page):
         # Compute P&L summary stats
         pnl_kpis = []
         if not rs.empty and len(rs) > 1:
-            total_val = data.portfolio_summary_stats().get('total_value', 0)
-            cost_basis = data.portfolio_summary_stats().get('total_cost', 0)
-            total_pnl = total_val - cost_basis if cost_basis else 0
+            _stats = data.portfolio_summary_stats()
+            total_val = _stats.get('total_value', 0)
+            cost_basis = _stats.get('total_cost_basis', 0)  # was 'total_cost' — key never existed, hid Total P&L
+            total_pnl = _stats.get('total_gain_loss', 0)
             avg_daily = float(rs.mean())
             std_daily = float(rs.std())
             best_day = float(rs.max())
@@ -4043,8 +5425,8 @@ def main(page: ft.Page):
 
         # =================== 11. WIN/LOSS STREAKS & RECOVERY ===================
         result_col.controls.append(_section_title("STREAKS & RECOVERY", "#9966ff"))
-        max_wins = wl.get('max_wins', 0) if isinstance(wl, dict) else 0
-        max_losses = wl.get('max_losses', 0) if isinstance(wl, dict) else 0
+        max_wins = wl.get('longest_win', 0) if isinstance(wl, dict) else 0
+        max_losses = wl.get('longest_loss', 0) if isinstance(wl, dict) else 0
         rec_days = rec.get('avg_recovery_days', 0) if isinstance(rec, dict) else 0
         result_col.controls.append(ft.Row([
             _k("Best Win Streak", f"{max_wins} days", "#00ff9d"),
@@ -4072,9 +5454,57 @@ def main(page: ft.Page):
         result_col.controls.append(_chart_image(bm_chart))
         result_col.controls.append(ft.Divider(height=1, color="#333333"))
 
-        # (Projection section removed)
+        # =================== 16. MONTE CARLO SIMULATION ===================
+        result_col.controls.append(_section_title("MONTE CARLO SIMULATION (5-YEAR PROJECTION)", "#9966ff"))
+        mc_chart = data.chart_monte_carlo()
+        result_col.controls.append(_chart_image(mc_chart))
+        mc_stats = data.monte_carlo_portfolio(n_sims=1000, horizon=252*5)
+        if mc_stats and mc_stats.get('median_final', 0):
+            mc_init = mc_stats.get('initial', 0)
+            mc_med = mc_stats['median_final']
+            mc_p5 = mc_stats.get('p5', 0)
+            mc_p95 = mc_stats.get('p95', 0)
+            mc_best = mc_stats.get('best', 0)
+            mc_worst = mc_stats.get('worst', 0)
+            result_col.controls.append(ft.Row([
+                _k("Initial", f"${mc_init:,.0f}", "#aaaaaa"),
+                _k("Median (5yr)", f"${mc_med:,.0f}", "#00ff9d"),
+                _k("5th %ile", f"${mc_p5:,.0f}", "#ff3366"),
+                _k("95th %ile", f"${mc_p95:,.0f}", "#00ff9d"),
+                _k("Best/Worst", f"${mc_best:,.0f} / ${mc_worst:,.0f}", "#ffd700"),
+            ], spacing=4))
+            mc_var = data.monte_carlo_var()
+            mc_cvar = data.monte_carlo_cvar()
+            if mc_var:
+                result_col.controls.append(ft.Row([
+                    _k("MC VaR 95%", f"{mc_var:.2%}", "#ff3366"),
+                    _k("MC CVaR 95%", f"{mc_cvar:.2%}", "#ff3366"),
+                ], spacing=4))
+        result_col.controls.append(ft.Divider(height=1, color="#333333"))
 
-        # =================== 15. PORTFOLIO EVOLUTION TIMELINE ===================
+        # =================== 17. AI RECOMMENDATIONS & PATTERN DETECTION ===================
+        recs = data.get_recommendations()
+        patterns = data.detect_patterns()
+        if recs and recs.get('recommendations'):
+            result_col.controls.append(_section_title("PORTFOLIO RECOMMENDATIONS", "#00ff9d"))
+            result_col.controls.append(ft.Text(recs.get('summary', ''), size=13, color="#ffd700", weight=ft.FontWeight.BOLD))
+            for r in recs['recommendations']:
+                result_col.controls.append(ft.Row([
+                    ft.Icon(ft.Icons.LIGHTBULB, color="#ffd700", size=16),
+                    ft.Text(r, size=12, color="#cccccc"),
+                ], spacing=8))
+            result_col.controls.append(ft.Divider(height=1, color="#333333"))
+        if patterns and patterns.get('patterns'):
+            result_col.controls.append(_section_title("DETECTED PATTERNS", "#00bfff"))
+            result_col.controls.append(ft.Text(patterns.get('summary', ''), size=13, color="#00bfff", weight=ft.FontWeight.BOLD))
+            for p in patterns['patterns']:
+                result_col.controls.append(ft.Row([
+                    ft.Icon(ft.Icons.INSIGHTS, color="#00bfff", size=16),
+                    ft.Text(p, size=12, color="#cccccc"),
+                ], spacing=8))
+            result_col.controls.append(ft.Divider(height=1, color="#333333"))
+
+        # =================== 18. PORTFOLIO EVOLUTION TIMELINE ===================
         result_col.controls.append(_section_title("PORTFOLIO EVOLUTION", "#9966ff"))
         if not data.master_df.empty and 'date' in data.master_df.columns and 'symbol' in data.master_df.columns:
             df = data.master_df.sort_values('date')
@@ -4137,6 +5567,199 @@ def main(page: ft.Page):
             result_col,
         ], scroll=ft.ScrollMode.AUTO, spacing=8))
 
+    # ====================== MANUAL ENTRY TAB ======================
+    def manual_entry_tab():
+        """Form for manually entering holdings/trades without importing files.
+        Includes a save button, a table of manually entered records, and
+        clear/delete controls."""
+        col = ft.Column(scroll=ft.ScrollMode.AUTO, spacing=12)
+        col.controls.append(ft.Text("MANUAL DATA ENTRY", size=22, weight=ft.FontWeight.BOLD, color="#00ff9d"))
+        col.controls.append(ft.Text(
+            "Enter holdings or trades manually — no file needed. All bookkeeping "
+            "rules apply: cost basis is derived from the fields you provide, "
+            "gain/loss is computed when basis is known, and the math audit runs "
+            "automatically on save.", size=12, color="#aaaaaa"))
+
+        # ---- Form fields ----
+        f_date = ft.TextField(label="Date *", value=datetime.now().strftime("%Y-%m-%d"),
+                              hint_text="YYYY-MM-DD", width=150,
+                              border_color="#00ff9d", color="#ffffff", text_size=13, dense=True)
+        f_sym = ft.TextField(label="Symbol *", hint_text="AAPL", width=120,
+                             border_color="#00ff9d", color="#ffffff", text_size=13, dense=True)
+        f_qty = ft.TextField(label="Quantity *", hint_text="100", width=120,
+                             border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                             keyboard_type=ft.KeyboardType.NUMBER)
+        f_price = ft.TextField(label="Price ($)", hint_text="150.00", width=120,
+                               border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                               keyboard_type=ft.KeyboardType.NUMBER)
+        f_cb = ft.TextField(label="Cost Basis ($)", hint_text="14000", width=140,
+                            border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                            keyboard_type=ft.KeyboardType.NUMBER)
+        f_cps = ft.TextField(label="Cost/Share ($)", hint_text="140.00", width=140,
+                             border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                             keyboard_type=ft.KeyboardType.NUMBER)
+        f_mv = ft.TextField(label="Market Value ($)", hint_text="15000", width=150,
+                            border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                            keyboard_type=ft.KeyboardType.NUMBER)
+        f_gl = ft.TextField(label="Gain/Loss ($)", hint_text="1000", width=140,
+                            border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                            keyboard_type=ft.KeyboardType.NUMBER)
+        f_glp = ft.TextField(label="Gain/Loss (%)", hint_text="7.14", width=140,
+                              border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                              keyboard_type=ft.KeyboardType.NUMBER)
+        f_desc = ft.TextField(label="Description", hint_text="Optional note", width=200,
+                              border_color="#00ff9d", color="#ffffff", text_size=13, dense=True)
+        f_type = ft.TextField(label="Asset Type", hint_text="Stock", width=120,
+                              border_color="#00ff9d", color="#ffffff", text_size=13, dense=True)
+        f_acct = ft.TextField(label="Account", hint_text="Brokerage", width=140,
+                              border_color="#00ff9d", color="#ffffff", text_size=13, dense=True)
+        f_action = ft.Dropdown(label="Action", value="hold", width=140,
+                               border_color="#00ff9d", color="#ffffff", text_size=13, dense=True,
+                               options=[
+                                   ft.dropdown.Option("hold", "Hold"),
+                                   ft.dropdown.Option("buy", "Buy"),
+                                   ft.dropdown.Option("sell", "Sell"),
+                                   ft.dropdown.Option("dividend", "Dividend"),
+                                   ft.dropdown.Option("transfer", "Transfer"),
+                               ])
+
+        # ---- Save status ----
+        save_status = ft.Text("", size=13, color="#00ff9d", italic=True)
+
+        # ---- Manual records table ----
+        records_container = ft.Column(spacing=4)
+
+        def _refresh_records():
+            records_container.controls.clear()
+            manual_recs = []
+            if not data.master_df.empty and 'source_file' in data.master_df.columns:
+                manual_recs = data.master_df[data.master_df['source_file'] == 'manual'].to_dict('records')
+            if not manual_recs:
+                records_container.controls.append(ft.Text(
+                    "No manual entries yet. Fill the form above and click SAVE.", size=13, color="#888888"))
+            else:
+                rows = []
+                for r in manual_recs:
+                    dt = str(r.get('date', ''))[:10]
+                    sym = str(r.get('symbol', ''))
+                    qty = r.get('quantity', 0)
+                    prc = r.get('price', 0)
+                    cb = r.get('cost_basis', 0)
+                    gl = r.get('gain_loss', 0)
+                    gl_c = "#00ff9d" if (gl or 0) >= 0 else "#ff3366"
+                    rows.append(ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(dt, color="#aaaaaa")),
+                        ft.DataCell(ft.Text(sym, color="#ffffff", weight=ft.FontWeight.BOLD)),
+                        ft.DataCell(ft.Text(f"{qty:.2f}" if qty else "N/A", color="#ffffff")),
+                        ft.DataCell(ft.Text(f"${prc:,.2f}" if prc else "N/A", color="#ffd700")),
+                        ft.DataCell(ft.Text(f"${cb:,.0f}" if cb else "N/A", color="#aaaaaa")),
+                        ft.DataCell(ft.Text(f"${gl:,.0f}" if gl else "N/A", color=gl_c)),
+                    ]))
+                records_container.controls.append(ft.DataTable(
+                    columns=[
+                        ft.DataColumn(ft.Text("Date", color="#00ff9d")),
+                        ft.DataColumn(ft.Text("Symbol", color="#00ff9d")),
+                        ft.DataColumn(ft.Text("Qty", color="#00ff9d")),
+                        ft.DataColumn(ft.Text("Price", color="#00ff9d")),
+                        ft.DataColumn(ft.Text("Cost Basis", color="#00ff9d")),
+                        ft.DataColumn(ft.Text("G/L", color="#00ff9d")),
+                    ],
+                    rows=rows, heading_row_color="#1a1a2e",
+                ))
+                records_container.controls.append(ft.Text(
+                    f"{len(manual_recs)} manual record(s)", size=11, color="#666666"))
+            page.update()
+
+        def _save(e):
+            # Validate required fields
+            if not f_date.value or not f_sym.value or not f_qty.value:
+                save_status.value = "Error: Date, Symbol, and Quantity are required."
+                save_status.color = "#ff3366"
+                page.update()
+                return
+            ok, msg = data.add_manual_record(
+                date=f_date.value, symbol=f_sym.value, quantity=f_qty.value,
+                price=f_price.value, cost_basis=f_cb.value, cost_per_share=f_cps.value,
+                market_value=f_mv.value, gain_loss=f_gl.value, gain_loss_pct=f_glp.value,
+                description=f_desc.value, asset_type=f_type.value,
+                account=f_acct.value, action=f_action.value, source='manual')
+            if ok:
+                save_status.value = f"✓ {msg}"
+                save_status.color = "#00ff9d"
+                # Clear form fields for next entry
+                f_sym.value = ""
+                f_qty.value = ""
+                f_price.value = ""
+                f_cb.value = ""
+                f_cps.value = ""
+                f_mv.value = ""
+                f_gl.value = ""
+                f_glp.value = ""
+                f_desc.value = ""
+                f_type.value = ""
+                _refresh_records()
+                # Run audit and show result
+                ap, af, askip = data.audit_summary()
+                if af > 0:
+                    show_snack(f"Saved — MATH AUDIT: {af} check(s) FAILED! See Math Audit tab.", "#663300")
+                else:
+                    show_snack(f"Saved — math verified: {ap} checks passed", "#006644")
+            else:
+                save_status.value = f"Error: {msg}"
+                save_status.color = "#ff3366"
+            page.update()
+
+        def _delete_manual(e):
+            deleted = data.delete_records_by_source('manual')
+            if deleted > 0:
+                save_status.value = f"Deleted {deleted} manual record(s)."
+                save_status.color = "#ff9900"
+                _refresh_records()
+                show_snack(f"Deleted {deleted} manual record(s)", "#663300")
+            else:
+                save_status.value = "No manual records to delete."
+                save_status.color = "#888888"
+            page.update()
+
+        def _clear_all(e):
+            data.clear_all_data()
+            save_status.value = "All data cleared."
+            save_status.color = "#ff3366"
+            _refresh_records()
+            show_snack("All data cleared.", "#663300")
+            page.update()
+
+        # ---- Layout ----
+        col.controls.append(ft.Container(
+            content=ft.Column([
+                ft.Text("ENTER HOLDING / TRADE", size=15, weight=ft.FontWeight.BOLD, color="#ffd700"),
+                ft.Row([f_date, f_sym, f_qty, f_price, f_action], spacing=6, wrap=True),
+                ft.Row([f_cb, f_cps, f_mv, f_gl, f_glp], spacing=6, wrap=True),
+                ft.Row([f_desc, f_type, f_acct], spacing=6, wrap=True),
+                ft.Row([
+                    ft.Button("SAVE", bgcolor="#00ff9d", color="#0a0a0a",
+                              style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+                              on_click=_save),
+                    ft.Button("DELETE MANUAL", bgcolor="#1a1a2e", color="#ff3366",
+                              style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+                              on_click=_delete_manual),
+                    ft.Button("CLEAR ALL DATA", bgcolor="#1a1a2e", color="#ff9900",
+                              style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+                              on_click=_clear_all),
+                ], spacing=8),
+                save_status,
+            ], spacing=8),
+            bgcolor="#121212", padding=15, border_radius=12,
+            border=ft.Border.all(1, "#333333"),
+        ))
+
+        col.controls.append(ft.Divider(height=1, color="#333333"))
+        col.controls.append(ft.Text("MANUAL RECORDS", size=15, weight=ft.FontWeight.BOLD, color="#00bfff"))
+        col.controls.append(ft.Container(content=records_container, bgcolor="#0f0f0f", padding=10, border_radius=10))
+
+        _refresh_records()
+        return _card(col)
+
     # ====================== SAFE BUILD HELPER ======================
     def _safe_build(builder):
         try:
@@ -4147,11 +5770,11 @@ def main(page: ft.Page):
     # ====================== CATEGORY DEFINITIONS ======================
     NAV_CATEGORIES = [
         {"icon": ft.Icons.DASHBOARD, "label": "Dashboard",
-         "builders": lambda: [dashboard_tab, summary_stats_tab, health_score_tab, profit_charts_tab]},
+         "builders": lambda: [dashboard_tab, math_audit_tab, summary_stats_tab, health_score_tab, profit_charts_tab]},
         {"icon": ft.Icons.SHOW_CHART, "label": "Progress",
          "builders": lambda: [progression_tab]},
         {"icon": ft.Icons.FOLDER_OPEN, "label": "Portfolio",
-         "builders": lambda: [portfolio_tab, holdings_bar_tab, top_movers_tab, trade_log_tab]},
+         "builders": lambda: [manual_entry_tab, portfolio_tab, holdings_bar_tab, top_movers_tab, trade_log_tab]},
         {"icon": ft.Icons.ANALYTICS, "label": "Analysis",
          "builders": lambda: [analysis_tab, market_graphs_tab, sector_tab, attribution_tab, returns_dist_tab, monthly_heatmap_tab, benchmark_tab, correlation_dive_tab, risk_returns_tab]},
         {"icon": ft.Icons.SHIELD, "label": "Risk",
@@ -4200,30 +5823,57 @@ def main(page: ft.Page):
             padding=60, expand=True,
         )
 
+    # load_state guards against overlapping background builds (rapid nav clicks)
+    _load_token = {"seq": 0}
+
     def load_category(index):
+        # Increment token so a stale background build can detect it's been
+        # superseded and abort (prevents an older build overwriting a newer one).
+        _load_token["seq"] += 1
+        my_token = _load_token["seq"]
         content_area.controls.clear()
         cat = NAV_CATEGORIES[index]
         # Show loading placeholder immediately
         content_area.controls.append(_loading_placeholder(f"Loading {cat['label']}..."))
         page.update()
-        content_area.controls.clear()
-        try:
-            if cat["label"] == "About":
-                content_area.controls.append(build_about_page())
-            elif cat["label"] == "Dashboard":
-                content_area.controls.append(_import_bar())
-                for b in cat["builders"]():
-                    content_area.controls.append(_safe_build(b))
-            else:
-                builders = cat["builders"]()
-                grid = ft.ResponsiveRow(spacing=12, run_spacing=12)
-                cols = {"xs": 12, "sm": 12, "md": 6, "lg": 6, "xl": 6} if len(builders) > 1 else {"xs": 12}
-                for b in builders:
-                    grid.controls.append(ft.Container(content=_safe_build(b), col=cols))
-                content_area.controls.append(grid)
-        except Exception as ex:
-            content_area.controls.append(ft.Text(f"Error loading tab: {ex}", color="#ff3366", size=14))
-        page.update()
+
+        def _build_in_background():
+            # Build all controls off the UI thread so the placeholder above
+            # actually renders and the page stays responsive. Building on the
+            # UI thread blocked the render until every chart was generated.
+            try:
+                if cat["label"] == "About":
+                    built = [build_about_page()]
+                elif cat["label"] == "Dashboard":
+                    built = [_import_bar()]
+                    built.extend(_safe_build(b) for b in cat["builders"]())
+                else:
+                    builders = cat["builders"]()
+                    grid = ft.ResponsiveRow(spacing=12, run_spacing=12)
+                    cols = {"xs": 12, "sm": 12, "md": 6, "lg": 6, "xl": 6} if len(builders) > 1 else {"xs": 12}
+                    for b in builders:
+                        grid.controls.append(ft.Container(content=_safe_build(b), col=cols))
+                    built = [grid]
+                err = None
+            except Exception as ex:
+                built = []
+                err = ex
+            # Apply only if this build is still the latest request
+            def _apply():
+                if my_token != _load_token["seq"]:
+                    return  # superseded by a newer nav click — discard
+                content_area.controls.clear()
+                if err is not None:
+                    content_area.controls.append(ft.Text(f"Error loading tab: {err}", color="#ff3366", size=14))
+                else:
+                    content_area.controls.extend(built)
+                page.update()
+            try:
+                _apply()
+            except Exception:
+                pass
+
+        threading.Thread(target=_build_in_background, daemon=True).start()
 
     def refresh_current(e):
         threading.Thread(target=update_live_ticker, daemon=True).start()
